@@ -8,7 +8,14 @@ const { installTo } = require('./installer-core')
 const { DiscordPresence } = require('./discord-presence')
 const { registerSecureIpc } = require('./secure-store')
 
-const APP_VERSION = '1.0.0'
+// La versión sale de package.json (app.getVersion()), así no se queda atrás.
+const APP_VERSION = (() => {
+  try {
+    return app.getVersion()
+  } catch {
+    return '1.0.3'
+  }
+})()
 const appRoot = path.join(__dirname, '..')
 const iconPath = path.join(__dirname, 'assets', 'icon.png')
 const configDir = path.join(app.getPath('appData'), 'KaferProjectsLauncher')
@@ -23,6 +30,21 @@ let tray = null
 
 app.setName('KaferProjects Launcher')
 app.setAppUserModelId('net.kaferprojects.launcher')
+
+// Una sola instancia. Abrir la app otra vez (acceso directo, menú inicio…)
+// dejaba varias copias abiertas y al cerrar una seguían vivos los procesos de
+// las demás. El instalador se queda fuera para poder abrirse con la app en
+// marcha.
+const installerMode = process.argv.includes('--installer') || process.env.EKO_FORCE_INSTALLER === '1'
+const hasSingleInstanceLock = app.isPackaged && !installerMode ? app.requestSingleInstanceLock() : true
+if (!hasSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => showMainWindow())
+}
+
+// Procesos auxiliares lanzados por la app (escaneo de puertos de instancias).
+const activeChildren = new Set()
 
 function readConfig() {
   try {
@@ -50,6 +72,29 @@ function showMainWindow() {
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
+}
+
+// Diagnóstico de tamaño (solo con EKO_DEBUG=1): compara el marco de la ventana
+// con lo que mide la página dentro. Sirve para detectar que el contenido se
+// quedó con el tamaño anterior al maximizar.
+function logWindowMetrics(label) {
+  if (process.env.EKO_DEBUG !== '1' || !mainWindow || mainWindow.isDestroyed()) return
+  try {
+    const bounds = mainWindow.getBounds()
+    const content = mainWindow.getContentBounds()
+    const display = screen.getDisplayMatching(bounds)
+    logBoot(
+      `${label} bounds=${bounds.width}x${bounds.height} content=${content.width}x${content.height} ` +
+        `workArea=${display.workAreaSize.width}x${display.workAreaSize.height} maximized=${mainWindow.isMaximized()} ` +
+        `zoom=${mainWindow.webContents.getZoomFactor()}`,
+    )
+    mainWindow.webContents
+      .executeJavaScript(
+        '({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio, docW: document.documentElement.clientWidth, docH: document.documentElement.clientHeight })',
+      )
+      .then((m) => logBoot(`${label} renderer=${m.w}x${m.h} doc=${m.docW}x${m.docH} dpr=${m.dpr}`))
+      .catch(() => {})
+  } catch {}
 }
 
 function destroyTray() {
@@ -206,15 +251,28 @@ function openMain(installPath) {
   else if (app.isPackaged) mainWindow.loadFile(path.join(app.getAppPath(), 'out', 'index.html'))
   else mainWindow.loadFile(path.join(installPath, 'app', 'index.html'))
 
-  mainWindow.once('ready-to-show', () => mainWindow && mainWindow.show())
+  mainWindow.once('ready-to-show', () => {
+    if (!mainWindow) return
+    // La app abre en ventana completa (maximizada). El orden importa: al
+    // maximizar una ventana todavía oculta, Windows deja el contenido pintado
+    // con el tamaño inicial (1100x680) dentro del marco maximizado. Se muestra
+    // primero y se maximiza después.
+    mainWindow.show()
+    mainWindow.maximize()
+    setTimeout(() => logWindowMetrics('ready-to-show'), 300)
+  })
   mainWindow.webContents.on('did-fail-load', (_event, code, description, url) => {
     logBoot(`main did-fail-load: ${code} ${description} ${url}`)
-    if (mainWindow && !mainWindow.isVisible()) mainWindow.show()
+    if (mainWindow && !mainWindow.isVisible()) {
+      mainWindow.show()
+      mainWindow.maximize()
+    }
   })
   setTimeout(() => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
       logBoot('main fallback show (ready-to-show never fired)')
       mainWindow.show()
+      mainWindow.maximize()
     }
   }, 4000)
   mainWindow.on('close', (event) => {
@@ -228,14 +286,24 @@ function openMain(installPath) {
   mainWindow.on('closed', () => {
     mainWindow = null
     destroyTray()
+    // Con la ventana oculta de Aternos viva, 'window-all-closed' nunca llega y
+    // la app se quedaba en segundo plano con todos sus procesos. Si no está
+    // activado "minimizar al cerrar", se cierra la app de verdad.
+    if (!settingsCache.minimizeOnClose) app.quit()
   })
 
   mainWindow.webContents.on('did-finish-load', () => {
-    if (settingsCache.uiScale && uiScaleFactors[settingsCache.uiScale] && mainWindow) {
+    if (!mainWindow) return
+    // Si el sistema ignoró el maximize (o la ventana se creó de nuevo), se
+    // vuelve a aplicar y se comprueba que el contenido ocupa todo el marco.
+    if (!mainWindow.isMaximized() && mainWindow.isVisible()) mainWindow.maximize()
+    if (settingsCache.uiScale && uiScaleFactors[settingsCache.uiScale]) {
       try {
         mainWindow.webContents.setZoomFactor(uiScaleFactors[settingsCache.uiScale])
       } catch {}
     }
+    logWindowMetrics('did-finish-load')
+    setTimeout(() => logWindowMetrics('t+3s'), 3000)
   })
 
   startPresence()
@@ -457,7 +525,9 @@ function raknetPing(host, port, timeoutMs = 1800) {
         const strLen = msg.readUInt16BE(33)
         const info = msg.slice(35, 35 + strLen).toString('utf8')
         const parts = info.split(';')
-        const isOffline = (parts[1] || '').trim().toLowerCase() === 'offline'
+        // Aternos y otros hosts dormidos responden al ping con el MOTD
+        // "This server is offline.": eso es un servidor apagado, no online.
+        const isOffline = /offline/i.test(`${parts[1] || ''} ${parts[7] || ''}`)
         finish({
           online: !isOffline,
           players: Number.parseInt(parts[4], 10) || 0,
@@ -502,23 +572,44 @@ function netherNetPing(host, port, timeoutMs = 2500) {
     const timer = setTimeout(() => finish({ online: false }), timeoutMs)
     socket.on('connect', () => {
       socket.write(
-        `GET /v1/join HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\nUser-Agent: KaferProjectsLauncher/${APP_VERSION}\r\n\r\n`,
+        `GET /v1/join HTTP/1.1\r\nHost: ${host}:${port}\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: KaferProjectsLauncher/${APP_VERSION}\r\n\r\n`,
       )
     })
     socket.on('data', (chunk) => {
       chunks.push(chunk)
-      const head = Buffer.concat(chunks).toString('latin1', 0, 64)
+      const text = Buffer.concat(chunks).toString('utf8')
+      const head = text.slice(0, 64)
       const match = head.match(/HTTP\/[\d.]+ (\d{3})/)
       if (!match) return
+      if (match[1] !== '200') {
+        clearTimeout(timer)
+        return finish({ online: false })
+      }
+      // El cuerpo trae el nombre del servidor. Un servidor Aternos dormido
+      // responde 200 con name "This server is offline.": hay que mirarlo.
+      const split = text.indexOf('\r\n\r\n')
+      if (split < 0) return
+      const rawBody = text.slice(split + 4)
+      if (!rawBody.trim()) return
+      let name = ''
+      try {
+        const json = JSON.parse(rawBody)
+        name = String(json?.name || json?.motd || '')
+      } catch {
+        // Cuerpo incompleto o con chunked encoding: seguimos esperando.
+        return
+      }
       clearTimeout(timer)
-      if (match[1] !== '200') return finish({ online: false })
+      if (/server is offline/i.test(name)) {
+        return finish({ online: false, motd: name, transport: 'nethernet' })
+      }
       finish({
         online: true,
         transport: 'nethernet',
         players: null,
         maxPlayers: null,
         playersUnknown: true,
-        motd: '',
+        motd: name,
         subMotd: '',
         version: '',
         protocol: 0,
@@ -756,6 +847,8 @@ function discoverBedrockPorts(ip, timeoutMs = 22000) {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       })
+      activeChildren.add(child)
+      child.on('exit', () => activeChildren.delete(child))
     } catch {
       return resolve([])
     }
@@ -833,19 +926,77 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-/** ¿Está abierto Minecraft Bedrock? Consulta síncrona y corta a tasklist. */
-function minecraftRunning() {
+// Bedrock se abre por su AppID (shell:AppsFolder), no con el enlace
+// minecraft://: así el juego arranca siempre, incluso cuando Windows no tiene
+// registrado el manejador del protocolo (pasa en algunas instalaciones y era
+// el motivo de que JUGAR se quedara en "CONECTANDO…" sin abrir nada).
+const MINECRAFT_APP_ID = 'Microsoft.MinecraftUWP_8wekyb3d8bbwe!Game'
+
+function minecraftAppId() {
   try {
-    const result = spawnSync('tasklist', ['/NH'], { windowsHide: true, timeout: 15000, encoding: 'utf8' })
-    if (result.error) {
-      logBoot(`minecraftRunning: error=${result.error.message}`)
-      return null
-    }
-    return /Minecraft\.Windows\.exe/i.test(String(result.stdout || ''))
+    const packagesDir = path.join(process.env.LOCALAPPDATA || '', 'Packages')
+    const family = fs.readdirSync(packagesDir).find((name) => /^Microsoft\.MinecraftUWP_/i.test(name))
+    if (family) return `${family}!Game`
+  } catch {}
+  return MINECRAFT_APP_ID
+}
+
+/** Abre Minecraft Bedrock sin pasar por el protocolo minecraft://. */
+function launchMinecraft() {
+  try {
+    spawn('explorer.exe', [`shell:AppsFolder\\${minecraftAppId()}`], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    }).unref()
+    return true
   } catch (error) {
-    logBoot(`minecraftRunning: excepción ${String(error && error.message)}`)
-    return null
+    logBoot(`launchMinecraft: ${String(error && error.message)}`)
+    return false
   }
+}
+
+/** Proceso del juego y si ya tiene ventana con título (menú cargando o listo). */
+function minecraftState() {
+  try {
+    const result = spawnSync(
+      'tasklist',
+      ['/V', '/NH', '/FO', 'CSV', '/FI', 'IMAGENAME eq Minecraft.Windows.exe'],
+      { windowsHide: true, timeout: 15000, encoding: 'utf8' },
+    )
+    const line = String(result.stdout || '')
+      .split(/\r?\n/)
+      .find((row) => /Minecraft\.Windows\.exe/i.test(row))
+    if (!line) return { running: false, window: false }
+    const cells = line.match(/"([^"]*)"/g) || []
+    const title = String(cells[cells.length - 1] || '').replace(/^"|"$/g, '').trim()
+    const hasWindow = Boolean(title) && !/^n\/?a$/i.test(title)
+    return { running: true, window: hasWindow }
+  } catch (error) {
+    logBoot(`minecraftState: ${String(error && error.message)}`)
+    return { running: false, window: false }
+  }
+}
+
+/** Espera a que el juego muestre su ventana y el menú se asiente: el aviso de
+ *  "¿Quieres unirte a un servidor externo?" se pierde si llega mientras carga. */
+async function waitForMinecraftMenu({ timeoutMs, alreadyRunning }) {
+  const start = Date.now()
+  let windowSeen = 0
+  while (Date.now() - start < timeoutMs) {
+    const state = minecraftState()
+    if (state.window) {
+      if (!windowSeen) {
+        windowSeen = Date.now()
+        // Si el jugador ya estaba en el menú, conectamos de inmediato.
+        if (alreadyRunning) return true
+      } else if (Date.now() - windowSeen >= 4000) {
+        return true
+      }
+    }
+    await delay(1000)
+  }
+  return false
 }
 
 /** Abre un enlace minecraft:// con ShellExecute (sin procesos externos:
@@ -874,34 +1025,32 @@ ipcMain.handle('game:join', async (_event, options = {}) => {
   if (!minecraftBedrockInstalled()) return { ok: false, error: 'not-installed' }
 
   const target = await resolveBedrockAddress(host, port)
-  // El cliente 1.26+ (transporte NetherNet) espera `serverAddress=host:puerto`;
-  // los clientes antiguos usan `serverUrl`/`serverPort`. Se envían ambos para
-  // que la ventana de confirmación aparezca en cualquier versión del juego.
-  // OJO: el juego NO decodifica URL-encoding en serverAddress: el separador de
-  // puerto debe ir en crudo (dos puntos), no como %3A.
-  const url =
-    `minecraft://connect/?serverUrl=${encodeURIComponent(target.host)}&serverPort=${target.port}` +
-    `&serverAddress=${target.host}:${target.port}`
+  // Enlace oficial de conexión: abre el aviso "¿Quieres unirte a un servidor
+  // externo?" dentro del juego y NO guarda el servidor en la lista. Se usan los
+  // argumentos documentados (serverUrl + serverPort).
+  const url = `minecraft://connect/?serverUrl=${encodeURIComponent(target.host)}&serverPort=${target.port}`
 
-  // Si Bedrock está cerrado, el aviso de "unirse a un servidor externo" se
-  // pierde: Windows abre el juego y la petición llega mientras aún carga.
-  // Por eso primero abrimos el juego, esperamos a que arranque y solo
-  // entonces enviamos el enlace de conexión.
-  // UN SOLO envío por clic en JUGAR. El deep link de conexión lanza Minecraft
-  // si está cerrado y Windows le entrega el enlace al juego, que lo procesa
-  // cuando el menú está listo (probado con Minecraft 1.26: la ventana de
-  // confirmación aparece sola al terminar de cargar). Si el jugador la cancela,
-  // no se vuelve a abrir hasta que pique JUGAR otra vez.
-  const running = await minecraftRunning()
-  logBoot(`game:join ${target.host}:${target.port} running=${running} envío único`)
-  try {
-    await openMinecraftUrl(url)
-  } catch (error) {
-    logBoot(`game:join EXC ${String(error && error.stack || error)}`)
+  // 1) Abrir el juego si está cerrado. 2) Esperar a que el menú esté listo.
+  // 3) Enviar el enlace una sola vez. Si el jugador cancela el aviso, no se
+  // vuelve a abrir hasta que pique JUGAR otra vez.
+  const before = minecraftState()
+  const started = !before.running
+  if (started && !launchMinecraft()) {
+    logBoot('game:join no se pudo lanzar Minecraft')
+    return { ok: false, error: 'launch-failed' }
+  }
+  const ready = await waitForMinecraftMenu({
+    timeoutMs: started ? 90000 : 8000,
+    alreadyRunning: !started,
+  })
+  logBoot(`game:join ${target.host}:${target.port} abrió=${started} menúListo=${ready}`)
+  const sent = await openMinecraftUrl(url)
+  if (!sent) {
+    logBoot('game:join el enlace de conexión no se pudo enviar')
     return { ok: false, error: 'launch-failed' }
   }
 
-  return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started: running === false }
+  return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started, ready }
 })
 
 // --- Addons / packs de Instancia ---
@@ -1281,6 +1430,19 @@ ipcMain.handle('aternos:status', async (_event, options = {}) => {
 })
 
 let aternosLoginWindow = null
+
+// Cierra las ventanas auxiliares (Aternos) antes de salir: si quedan abiertas,
+// Electron no considera que no haya ventanas y el proceso principal sobrevive.
+function closeAuxiliaryWindows() {
+  for (const win of [aternosLoginWindow, aternosHiddenWindow]) {
+    if (!win || win.isDestroyed()) continue
+    try { win.destroy() } catch {}
+  }
+  aternosLoginWindow = null
+  aternosHiddenWindow = null
+  aternosHiddenReady = false
+}
+
 ipcMain.handle('aternos:login', async () => {
   if (aternosLoginWindow && !aternosLoginWindow.isDestroyed()) {
     aternosLoginWindow.focus()
@@ -1446,48 +1608,84 @@ function findSkinPng(dir, skinUuid, depth = 0) {
   return null
 }
 
+/**
+ * Skins de TODAS las cuentas de Minecraft Bedrock usadas en este PC. Cada
+ * perfil del juego guarda en `options.txt` su `last_xuid` y la skin elegida en
+ * `custom_skins`, así que se pueden recoger todas sin abrir el juego.
+ */
+function collectLocalSkins() {
+  const base = path.join(app.getPath('appData'), 'Minecraft Bedrock', 'Users')
+  if (!fs.existsSync(base)) return []
+  const users = fs
+    .readdirSync(base, { withFileTypes: true })
+    // `Shared` no es una cuenta de Xbox: repite el último XUID con skins
+    // compartidas y publicaría la textura equivocada.
+    .filter((entry) => entry.isDirectory() && entry.name.trim().toLowerCase() !== 'shared')
+  const found = []
+  for (const user of users) {
+    const root = path.join(base, user.name, 'games', 'com.mojang')
+    const optionsFile = path.join(root, 'minecraftpe', 'options.txt')
+    let lastXuid = ''
+    let skinType = ''
+    try {
+      const text = fs.readFileSync(optionsFile, 'utf8')
+      const xuidMatch = text.match(/^last_xuid:(.*)$/m)
+      const skinMatch = text.match(/^game_skintypefull:(.*)$/m)
+      lastXuid = xuidMatch ? xuidMatch[1].trim() : ''
+      skinType = skinMatch ? skinMatch[1].trim() : ''
+    } catch {}
+    const skinUuid = skinType.includes('_') ? skinType.split('_').pop() : ''
+    const png = findSkinPng(path.join(root, 'custom_skins'), skinUuid)
+    if (!png) continue
+    let mtime = 0
+    try {
+      mtime = fs.statSync(png).mtimeMs
+    } catch {}
+    found.push({ xuid: lastXuid, png, mtime })
+  }
+  const seen = new Set()
+  return found
+    .sort((a, b) => b.mtime - a.mtime)
+    .filter((entry) => {
+      // Una sola skin por cuenta: la más reciente de sus carpetas de usuario.
+      if (!entry.xuid) return true
+      if (seen.has(entry.xuid)) return false
+      seen.add(entry.xuid)
+      return true
+    })
+}
+
+function skinDataUrl(file) {
+  const buffer = fs.readFileSync(file)
+  return `data:image/png;base64,${buffer.toString('base64')}`
+}
+
 ipcMain.handle('skin:local', async (_event, options = {}) => {
   try {
-    const base = path.join(app.getPath('appData'), 'Minecraft Bedrock', 'Users')
-    if (!fs.existsSync(base)) return null
     const wantedXuid = String(options.xuid || '').trim()
-    const users = fs.readdirSync(base, { withFileTypes: true }).filter((entry) => entry.isDirectory())
-    const candidates = []
-    for (const user of users) {
-      const root = path.join(base, user.name, 'games', 'com.mojang')
-      const optionsFile = path.join(root, 'minecraftpe', 'options.txt')
-      let lastXuid = ''
-      let skinType = ''
-      try {
-        const text = fs.readFileSync(optionsFile, 'utf8')
-        const xuidMatch = text.match(/^last_xuid:(.*)$/m)
-        const skinMatch = text.match(/^game_skintypefull:(.*)$/m)
-        lastXuid = xuidMatch ? xuidMatch[1].trim() : ''
-        skinType = skinMatch ? skinMatch[1].trim() : ''
-      } catch {}
-      const skinUuid = skinType.includes('_') ? skinType.split('_').pop() : ''
-      const png = findSkinPng(path.join(root, 'custom_skins'), skinUuid)
-      if (png) {
-        let mtime = 0
-        try {
-          mtime = fs.statSync(png).mtimeMs
-        } catch {}
-        candidates.push({ lastXuid, png, mtime })
-      }
-    }
-    if (!candidates.length) return null
-    candidates.sort((a, b) => {
-      const matchA = wantedXuid && a.lastXuid === wantedXuid ? 1 : 0
-      const matchB = wantedXuid && b.lastXuid === wantedXuid ? 1 : 0
-      if (matchA !== matchB) return matchB - matchA
-      return b.mtime - a.mtime
-    })
-    const chosen = wantedXuid ? candidates.find((item) => item.lastXuid === wantedXuid) : candidates[0]
+    const all = collectLocalSkins()
+    if (!all.length) return null
+    const chosen = wantedXuid ? all.find((item) => item.xuid === wantedXuid) : all[0]
     if (!chosen) return null
-    const buffer = fs.readFileSync(chosen.png)
-    return `data:image/png;base64,${buffer.toString('base64')}`
+    return skinDataUrl(chosen.png)
   } catch {
     return null
+  }
+})
+
+// Todas las skins del equipo (una por cuenta de Minecraft), con su XUID para
+// poder publicarlas y que Android pinte la skin real de cada cuenta.
+ipcMain.handle('skin:local-all', async () => {
+  try {
+    const out = []
+    for (const entry of collectLocalSkins()) {
+      try {
+        out.push({ xuid: entry.xuid, skin: skinDataUrl(entry.png) })
+      } catch {}
+    }
+    return out
+  } catch {
+    return []
   }
 })
 
@@ -1580,6 +1778,7 @@ ipcMain.on('installer:cancel', () => {
 })
 
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return
   logBoot(`whenReady packaged=${app.isPackaged} argv=${JSON.stringify(process.argv)} resourcesPath=${process.resourcesPath} appPath=${app.getAppPath()}`)
 
   if (app.isPackaged) {
@@ -1612,8 +1811,15 @@ app.whenReady().then(() => {
     else openInstaller()
   }
 
-  if (process.env.EKO_SMOKE === '1') {
-    setTimeout(() => app.quit(), 2500)
+  // Prueba automática: cierra la ventana principal como lo haría el usuario
+  // (no con app.quit()) para comprobar el cierre limpio de procesos.
+  const smokeMs = Number.parseInt(process.env.EKO_SMOKE_MS || '', 10)
+  if (process.env.EKO_SMOKE === '1' || smokeMs > 0) {
+    const wait = smokeMs > 0 ? smokeMs : 2500
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close()
+      else app.quit()
+    }, wait)
   }
 })
 
@@ -1631,6 +1837,21 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   app.isQuitting = true
   stopPresence()
+  closeAuxiliaryWindows()
+})
+
+// Al salir no debe quedar ningún proceso ni icono de la app: cerramos el
+// presence de Discord, la bandeja, las ventanas auxiliares y los procesos
+// pendientes.
+app.on('will-quit', () => {
+  app.isQuitting = true
+  stopPresence()
+  destroyTray()
+  closeAuxiliaryWindows()
+  for (const child of activeChildren) {
+    try { child.kill() } catch {}
+  }
+  activeChildren.clear()
 })
 
 app.on('activate', () => {
