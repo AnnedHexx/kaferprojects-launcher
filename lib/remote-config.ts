@@ -1,37 +1,96 @@
 import { type AdminConfig, type InstanceCode, normalizeConfig } from './admin-config'
 import { type CustomServer } from './servers'
+import { secureBridge } from './secure-bridge'
 
 /**
- * Sincronización remota de la configuración de administración (admins, baneos
- * y códigos de instancia). Todos los launchers descargan el JSON de una URL
- * pública (normalmente un Gist de GitHub) cada pocos segundos, y el admin
- * publica sus cambios en ese mismo Gist. Así las acciones del panel de admin
- * sí llegan a los launchers de los demás jugadores.
+ * Sincronización remota de la configuración de administración (admins, baneos,
+ * códigos de instancia, cuentas, perfiles e instancias compartidas).
+ *
+ * Modelo de seguridad:
+ *
+ * - **Lectura (todos los launchers):** JSON público del Gist por su URL raw.
+ *   No necesita credenciales, así que ningún token viaja dentro del .exe o del
+ *   APK y las instancias siguen llegando en tiempo real a todos.
+ * - **Escritura (solo administradores):** requiere un token de GitHub con
+ *   scope `gist`, que el admin introduce una vez en el Panel de administración
+ *   y se guarda cifrado con el llavero del sistema (DPAPI en Windows) a través
+ *   del puente seguro. Nunca se escribe en localStorage, ni en claro ni
+ *   cifrado con una clave que viaje en la app.
+ * - Sin llavero disponible (p. ej. Android), el token vive solo en
+ *   `sessionStorage`: se pierde al cerrar la app y hay que volver a pegarlo.
  */
 export type RemoteSettings = {
   /** URL raw del JSON público que todos los launchers consultan. */
   url: string
   /** ID del Gist donde el admin publica. */
   gistId: string
-  /** Token de GitHub con permiso "gist" (solo lo necesita el admin que publica). */
-  token: string
+}
+
+export type RemoteTokenInfo = {
+  /** Hay un token cargado en memoria. */
+  present: boolean
+  /** El token está guardado en el llavero del sistema (sobrevive al cierre). */
+  persisted: boolean
+  /** GitHub rechazó el token (401/403) en la última operación. */
+  rejected: boolean
 }
 
 const SETTINGS_KEY = 'kafer.admin.remote.v1'
+const TOKEN_SECRET_NAME = 'admin.github.token'
+const TOKEN_SESSION_KEY = 'kafer.admin.remote.token.session'
 export const CONFIG_FILENAME = 'kafer-admin-config.json'
 
 /**
- * URL pública del JSON que se incrusta al compilar el launcher. Pega aquí la
- * URL raw del Gist (o define NEXT_PUBLIC_KAFER_CONFIG_URL al compilar) para
- * que todos los equipos la usen sin configurar nada.
+ * Nube única de KaferProjects. Estos valores son públicos (la URL raw del Gist
+ * y su ID) y van como respaldo en el código para que TODAS las compilaciones
+ * apunten al mismo documento: PC, Android, CI y cualquier build sin
+ * `.env.local`. Si un build antiguo se hizo sin configuración, antes se quedaba
+ * aislado "como otro servidor" y no veía cuentas ni instancias.
+ *
+ * Se pueden sobrescribir con NEXT_PUBLIC_KAFER_CONFIG_URL / _GIST_ID.
  */
-export const DEFAULT_CONFIG_URL = process.env.NEXT_PUBLIC_KAFER_CONFIG_URL || ''
-const DEFAULT_GIST_ID = process.env.NEXT_PUBLIC_KAFER_CONFIG_GIST_ID || ''
-const DEFAULT_TOKEN = process.env.NEXT_PUBLIC_KAFER_CONFIG_TOKEN || ''
+const FALLBACK_CONFIG_URL =
+  'https://gist.githubusercontent.com/AnnedHexx/7607a14e034e559b830afef0baba6cb0/raw/kafer-admin-config.json'
+const FALLBACK_GIST_ID = '7607a14e034e559b830afef0baba6cb0'
+
+export const DEFAULT_CONFIG_URL = process.env.NEXT_PUBLIC_KAFER_CONFIG_URL || FALLBACK_CONFIG_URL
+const DEFAULT_GIST_ID = process.env.NEXT_PUBLIC_KAFER_CONFIG_GIST_ID || FALLBACK_GIST_ID
+
+// Relay (misma regla que `lib/relay.ts`). Se lee aquí sin importarlo para no
+// crear un ciclo relay <-> remote-config. El relay lee el Gist por la API de
+// GitHub (sin caché de CDN), así que un cambio de staff llega al instante; la
+// URL raw puede servir una copia vieja hasta 5 minutos.
+const RELAY_URL_KEY = 'kafer.relay.url'
+const RELAY_FALLBACK = (
+  process.env.NEXT_PUBLIC_KAFER_RELAY_URL || 'https://kaferprojects-relay.kaferprojects-launcher.workers.dev'
+).replace(/\/+$/, '')
+
+export function relayBaseUrl(): string {
+  if (!hasWindow()) return RELAY_FALLBACK
+  try {
+    const stored = String(window.localStorage.getItem(RELAY_URL_KEY) || '')
+      .trim()
+      .replace(/\/+$/, '')
+    return stored || RELAY_FALLBACK
+  } catch {
+    return RELAY_FALLBACK
+  }
+}
+
+// --- Token de administrador (solo en memoria tras cargarlo del llavero) ---
+let adminToken: string | null = null
+let tokenPersisted = false
+let tokenLoaded = false
+let tokenLoading: Promise<void> | null = null
+let tokenRejected = false
+
+function hasWindow(): boolean {
+  return typeof window !== 'undefined'
+}
 
 export function loadRemoteSettings(): RemoteSettings {
-  const defaults: RemoteSettings = { url: DEFAULT_CONFIG_URL, gistId: DEFAULT_GIST_ID, token: DEFAULT_TOKEN }
-  if (typeof window === 'undefined') return defaults
+  const defaults: RemoteSettings = { url: DEFAULT_CONFIG_URL, gistId: DEFAULT_GIST_ID }
+  if (!hasWindow()) return defaults
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY)
     if (!raw) return defaults
@@ -39,24 +98,166 @@ export function loadRemoteSettings(): RemoteSettings {
     return {
       url: String(parsed.url || '').trim() || DEFAULT_CONFIG_URL,
       gistId: String(parsed.gistId || '').trim() || DEFAULT_GIST_ID,
-      token: String(parsed.token || '').trim() || DEFAULT_TOKEN,
     }
   } catch {
     return defaults
   }
 }
 
+/** Guarda la dirección pública de la nube. El token NO entra aquí. */
 export function saveRemoteSettings(settings: RemoteSettings) {
-  if (typeof window === 'undefined') return
+  if (!hasWindow()) return
   try {
-    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+    window.localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ url: String(settings.url || '').trim(), gistId: String(settings.gistId || '').trim() }),
+    )
   } catch {}
 }
 
-/** ¿La sincronización en la nube está operativa (URL + Gist + token)? */
+export function hasRemoteToken(): boolean {
+  return Boolean(adminToken)
+}
+
+export function remoteTokenInfo(): RemoteTokenInfo {
+  return { present: Boolean(adminToken), persisted: tokenPersisted, rejected: tokenRejected }
+}
+
+async function storeToken(token: string): Promise<boolean> {
+  let persisted = false
+  try {
+    const bridge = secureBridge()
+    if (bridge) {
+      const result = await bridge.setSecret(TOKEN_SECRET_NAME, token)
+      persisted = result?.ok === true
+    }
+  } catch {}
+  if (!persisted && hasWindow()) {
+    try {
+      window.sessionStorage.setItem(TOKEN_SESSION_KEY, token)
+    } catch {}
+  }
+  adminToken = token
+  tokenPersisted = persisted
+  tokenLoaded = true
+  tokenRejected = false
+  // La credencial cambió: hay que volver a leer fresco (y sin ETag viejo).
+  freshEtag = null
+  freshConfig = null
+  return persisted
+}
+
+/**
+ * Versiones anteriores guardaban el token en `kafer.admin.remote.v1` (y antes
+ * aún se incrustaba al compilar). Se mueve al almacén seguro y se borra de
+ * localStorage para no dejarlo en texto plano.
+ */
+async function migrateLegacyToken(): Promise<void> {
+  if (!hasWindow()) return
+  let raw: string | null = null
+  try {
+    raw = window.localStorage.getItem(SETTINGS_KEY)
+  } catch {
+    return
+  }
+  if (!raw) return
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (typeof parsed.token !== 'string' || !parsed.token.trim()) return
+    const token = parsed.token.trim()
+    delete parsed.token
+    try {
+      window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(parsed))
+    } catch {}
+    await storeToken(token)
+  } catch {}
+}
+
+/** Carga el token del llavero una sola vez (idempotente y seguro de llamar en paralelo). */
+export function ensureRemoteTokenLoaded(): Promise<void> {
+  if (tokenLoaded) return Promise.resolve()
+  if (tokenLoading) return tokenLoading
+  tokenLoading = (async () => {
+    if (!hasWindow()) {
+      tokenLoaded = true
+      return
+    }
+    try {
+      await migrateLegacyToken()
+      if (!adminToken) {
+        try {
+          const stored = await secureBridge()?.getSecret(TOKEN_SECRET_NAME)
+          if (stored) {
+            adminToken = stored
+            tokenPersisted = true
+            tokenRejected = false
+          }
+        } catch {}
+      }
+      if (!adminToken) {
+        try {
+          const raw = window.sessionStorage.getItem(TOKEN_SESSION_KEY)
+          if (raw) {
+            adminToken = raw
+            tokenPersisted = false
+          }
+        } catch {}
+      }
+    } finally {
+      tokenLoaded = true
+    }
+  })()
+  return tokenLoading
+}
+
+/**
+ * Guarda el token de administrador. Se cifra con el llavero del sistema cuando
+ * existe; si no, queda solo para esta sesión.
+ */
+export async function setRemoteToken(
+  value: string,
+): Promise<{ ok: boolean; persisted: boolean; error?: string }> {
+  const token = String(value || '').trim()
+  if (!token) return { ok: false, persisted: false, error: 'Escribe el token de GitHub.' }
+  if (token.length < 20 || token.length > 255 || !/^[A-Za-z0-9_]+$/.test(token)) {
+    return {
+      ok: false,
+      persisted: false,
+      error: 'El token no tiene un formato válido. Copia el token completo de GitHub (empieza por ghp_ o github_pat_).',
+    }
+  }
+  const persisted = await storeToken(token)
+  return { ok: true, persisted }
+}
+
+/** Olvida el token en este equipo (llavero y sesión). */
+export async function clearRemoteToken(): Promise<void> {
+  adminToken = null
+  tokenPersisted = false
+  tokenRejected = false
+  tokenLoaded = true
+  freshEtag = null
+  freshConfig = null
+  try {
+    await secureBridge()?.deleteSecret(TOKEN_SECRET_NAME)
+  } catch {}
+  if (hasWindow()) {
+    try {
+      window.sessionStorage.removeItem(TOKEN_SESSION_KEY)
+    } catch {}
+  }
+}
+
+/** ¿Hay nube para LEER? (instancias, baneos, códigos...). No requiere token. */
 export function isRemoteSyncEnabled(): boolean {
   const settings = loadRemoteSettings()
-  return Boolean(settings.url && settings.gistId && settings.token)
+  return Boolean(settings.url || (settings.gistId && hasRemoteToken()))
+}
+
+/** ¿Este equipo puede PUBLICAR? Solo con token de administrador. */
+export function isRemoteWriteEnabled(): boolean {
+  const settings = loadRemoteSettings()
+  return Boolean(settings.gistId && hasRemoteToken())
 }
 
 /**
@@ -132,70 +333,218 @@ let changeQueue: Promise<unknown> = Promise.resolve()
 
 // Caché de lectura fresca (API de GitHub con ETag): una respuesta 304 significa
 // "sin cambios" y no consume límite de la API, así que el sondeo puede ser
-// frecuente sin penalización.
+// frecuente sin penalización. Solo se usa cuando hay token (admin).
 let freshEtag: string | null = null
 let freshConfig: AdminConfig | null = null
 
+function authFailure(status: number): boolean {
+  return status === 401 || status === 403
+}
+
 /**
- * Lee la configuración desde la API de GitHub (fuente siempre fresca, a
- * diferencia de la URL raw, que la CDN puede servir desactualizada).
- * Devuelve `null` si no hay cambios desde la última lectura (HTTP 304).
+ * Lectura autenticada (solo admin): fuente siempre fresca, porque la CDN de la
+ * URL raw puede servir una copia vieja. Devuelve `null` si no hay cambios
+ * desde la última lectura (HTTP 304).
  */
-export async function fetchFreshConfig(): Promise<AdminConfig | null> {
-  const settings = loadRemoteSettings()
-  if (!settings.gistId || !settings.token) {
-    // Sin API configurada: URL raw (puede llegar con caché desfasada).
-    return fetchConfig(settings.url)
-  }
+async function fetchFreshFromApi(settings: RemoteSettings): Promise<AdminConfig | null> {
+  if (!adminToken) throw new Error('Falta el token de administrador.')
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    Authorization: `Bearer ${settings.token}`,
+    Authorization: `Bearer ${adminToken}`,
   }
   if (freshEtag) headers['If-None-Match'] = freshEtag
+  const res = await fetch(`https://api.github.com/gists/${settings.gistId}`, {
+    headers,
+    cache: 'no-store',
+  })
+  if (res.status === 304) return null
+  if (!res.ok) {
+    const error = new Error(`GitHub ${res.status}`) as Error & { status?: number }
+    error.status = res.status
+    throw error
+  }
+  freshEtag = res.headers.get('etag')
+  const info = (await res.json()) as {
+    files?: Record<string, { content?: string; raw_url?: string; truncated?: boolean }>
+  }
+  const file = info?.files?.[CONFIG_FILENAME]
+  if (!file) throw new Error(`El Gist no contiene ${CONFIG_FILENAME}`)
+  tokenRejected = false
+  // La API trunca el contenido de archivos de más de 1 MB: en ese caso se lee
+  // el documento completo desde `raw_url` (que además está fijada al commit).
+  const content =
+    file.truncated || !file.content
+      ? await fetchRawText(file.raw_url || settings.url)
+      : file.content
+  freshConfig = normalizeConfig(JSON.parse(content))
+  return freshConfig
+}
+
+/**
+ * Lee la configuración compartida.
+ *
+ * Cualquier launcher la lee por la URL raw pública (sin credenciales). Si el
+ * equipo tiene token de administrador, se usa la API de GitHub con ETag para
+ * recibir los cambios al instante; si el token falla, se cae a la URL pública
+ * para no dejar al launcher sin instancias.
+ */
+export async function fetchFreshConfig(): Promise<AdminConfig | null> {
+  await ensureRemoteTokenLoaded()
+  const settings = loadRemoteSettings()
+
+  if (adminToken && settings.gistId) {
+    try {
+      return await fetchFreshFromApi(settings)
+    } catch (error) {
+      const status = (error as { status?: number }).status
+      if (status && authFailure(status)) tokenRejected = true
+      if (settings.url) {
+        try {
+          const fallback = await fetchConfig(settings.url)
+          freshConfig = fallback
+          return fallback
+        } catch {}
+      }
+      throw error
+    }
+  }
+
+  // Sin token: se lee el relay (siempre fresco) antes que la URL raw, cuya CDN
+  // puede tardar hasta 5 minutos en reflejar una expulsión del staff. El
+  // documento pesa más de 10 MB por los banners de las instancias: con 5 s el
+  // móvil abortaba justo aquí.
+  const relay = relayBaseUrl()
+  if (relay) {
+    try {
+      return await fetchConfig(`${relay}/config`, 30000)
+    } catch {
+      // Relay caído o sin red: se usa la copia pública.
+    }
+  }
+
+  if (!settings.url) return null
+  return fetchConfig(settings.url)
+}
+
+export type StaffSnapshot = { admins: string[]; bans: AdminConfig['bans'] }
+
+/**
+ * Lee SOLO el staff (admins y baneos) por el endpoint ligero del relay.
+ *
+ * El documento completo incluye los banners/iconos de las instancias y pesa
+ * más de 10 MB: en el móvil la lectura se cortaba por tiempo y el sondeo caía a
+ * la copia con caché de la CDN, así que añadir o quitar un administrador no se
+ * reflejaba nunca. Este JSON son unos pocos bytes y siempre está fresco.
+ */
+export async function fetchStaffConfig(timeoutMs = 8000): Promise<StaffSnapshot | null> {
+  const base = relayBaseUrl()
+  if (!base) return null
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const res = await fetch(`https://api.github.com/gists/${settings.gistId}`, { headers, cache: 'no-store' })
-    if (res.status === 304) return null
-    if (!res.ok) throw new Error(`GitHub ${res.status}`)
-    freshEtag = res.headers.get('etag')
-    const info = (await res.json()) as { files?: Record<string, { content?: string }> }
-    const content = info?.files?.[CONFIG_FILENAME]?.content
-    if (!content) throw new Error(`El Gist no contiene ${CONFIG_FILENAME}`)
-    freshConfig = normalizeConfig(JSON.parse(content))
-    return freshConfig
+    const res = await fetch(`${base}/v1/staff`, {
+      cache: 'no-store',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { ok?: boolean; admins?: unknown; bans?: unknown }
+    if (data?.ok !== true) return null
+    const clean = normalizeConfig({ admins: data.admins, bans: data.bans })
+    return { admins: clean.admins, bans: clean.bans }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Comprueba que el token guardado puede acceder al Gist (lectura autenticada).
+ * No publica nada.
+ */
+export async function verifyRemoteAccess(): Promise<{ ok: boolean; error?: string }> {
+  await ensureRemoteTokenLoaded()
+  const settings = loadRemoteSettings()
+  if (!settings.gistId) return { ok: false, error: 'Falta el ID del Gist.' }
+  if (!adminToken) return { ok: false, error: 'Falta el token de administrador.' }
+  try {
+    await fetchFreshFromApi(settings)
+    return { ok: true }
   } catch (error) {
-    // Respaldo: en el WebView de Android la API con Authorization puede
-    // chocar con CORS. La URL raw del Gist sí permite CORS y entrega la misma
-    // configuración (así las instancias se ven también en Android).
-    if (settings.url) {
-      try {
-        const fallback = await fetchConfig(settings.url)
-        freshConfig = fallback
-        return fallback
-      } catch {
-        throw error
+    const status = (error as { status?: number }).status
+    if (status && authFailure(status)) {
+      tokenRejected = true
+      return {
+        ok: false,
+        error:
+          status === 401
+            ? 'GitHub rechazó el token (401). Revisa que esté completo y sin caducar.'
+            : 'GitHub no permite usar ese token (403). Comprueba que tenga el scope `gist`.',
       }
     }
-    throw error
+    if (status === 404) {
+      return { ok: false, error: 'Ese Gist no existe o el token no tiene acceso a él (404).' }
+    }
+    return { ok: false, error: error instanceof Error ? error.message : 'No se pudo conectar con la nube.' }
   }
 }
 
 /**
  * Aplica un cambio a la configuración compartida de forma segura: lee la
  * última versión de la nube (API fresca, nunca la caché de CDN), aplica la
- * mutación y la publica (read-modify-write). Sin nube configurada aplica el
- * cambio solo en este equipo.
+ * mutación y la publica (read-modify-write).
+ *
+ * Sin token de administrador no se publica: el cambio se aplica solo en este
+ * equipo. Quien llama decide si eso tiene sentido (los launchers normales son
+ * de solo lectura).
  */
-export function applyRemoteChange(mutate: (doc: AdminConfig) => AdminConfig): Promise<AdminConfig> {
-  const settings = loadRemoteSettings()
-  if (!settings.url || !settings.gistId || !settings.token) {
-    const next = mutate(normalizeConfig(readLocalCache()))
-    saveCachedConfigSafe(next)
-    return Promise.resolve(next)
+/**
+ * Publica la lista de staff (admins y baneos) desde el Panel de administración.
+ *
+ * Con token de GitHub se escribe directo en el Gist; sin token (el caso normal)
+ * se usa el relay, que guarda el token en el servidor. Antes, sin token el
+ * cambio se quedaba solo en este equipo y el sondeo de 3 s lo borraba, así que
+ * añadir o quitar un admin no se aplicaba en ningún sitio.
+ */
+export async function applyStaffChange(
+  actor: string,
+  admins: string[],
+  bans: AdminConfig['bans'],
+): Promise<AdminConfig | null> {
+  await ensureRemoteTokenLoaded()
+  if (isRemoteWriteEnabled()) {
+    return applyRemoteChange((doc) => ({ ...doc, admins, bans }))
   }
+  const base = relayBaseUrl()
+  if (!base) return null
+  const res = await fetch(`${base}/v1/staff`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ actor, admins, bans }),
+    cache: 'no-store',
+  })
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; config?: unknown; error?: string }
+  if (!res.ok || data?.ok !== true) {
+    throw new Error(data?.error || `http-${res.status}`)
+  }
+  const config = data.config ? normalizeConfig(data.config) : null
+  // El relay no devuelve el estado "sin cambios" con el documento: se relee.
+  return config ?? (await fetchFreshConfig().catch(() => null))
+}
+
+export function applyRemoteChange(mutate: (doc: AdminConfig) => AdminConfig): Promise<AdminConfig> {
   const run = async (): Promise<AdminConfig> => {
+    await ensureRemoteTokenLoaded()
+    const settings = loadRemoteSettings()
+    if (!isRemoteWriteEnabled()) {
+      const next = mutate(normalizeConfig(readLocalCache()))
+      saveCachedConfigSafe(next)
+      return next
+    }
     const remote = (await fetchFreshConfig()) ?? freshConfig ?? normalizeConfig(readLocalCache())
     const merged = mutate(remote)
-    const result = await publishConfig(settings.gistId, settings.token, merged)
+    const result = await publishConfig(settings.gistId, adminToken || '', merged)
     // La publicación cambia el documento: invalidar el ETag para reler fresco.
     freshEtag = null
     freshConfig = result.config
@@ -208,7 +557,7 @@ export function applyRemoteChange(mutate: (doc: AdminConfig) => AdminConfig): Pr
 }
 
 function readLocalCache(): unknown {
-  if (typeof window === 'undefined') return {}
+  if (!hasWindow()) return {}
   try {
     const raw = window.localStorage.getItem('eko.remote-config.v1')
     return raw ? JSON.parse(raw) : {}
@@ -218,10 +567,25 @@ function readLocalCache(): unknown {
 }
 
 function saveCachedConfigSafe(config: AdminConfig) {
-  if (typeof window === 'undefined') return
+  if (!hasWindow()) return
   try {
     window.localStorage.setItem('eko.remote-config.v1', JSON.stringify(config))
   } catch {}
+}
+
+/** Texto plano del Gist sin caché (evita el truncado de 1 MB de la API). */
+async function fetchRawText(url: string, timeoutMs = 8000): Promise<string> {
+  if (!url) throw new Error('El Gist no expone una URL de lectura.')
+  const target = url.includes('?') ? `${url}&t=${Date.now()}` : `${url}?t=${Date.now()}`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetch(target, { cache: 'no-store', signal: controller.signal })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return await res.text()
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export async function fetchConfig(url: string, timeoutMs = 6000): Promise<AdminConfig> {
@@ -262,8 +626,14 @@ async function github(path: string, token: string, init: RequestInit = {}) {
 
 export async function readConfigFromGist(gistId: string, token: string): Promise<AdminConfig> {
   const info = await github(`/gists/${gistId}`, token)
-  const content = info?.files?.[CONFIG_FILENAME]?.content
-  if (!content) throw new Error(`El Gist no contiene ${CONFIG_FILENAME}`)
+  const file = info?.files?.[CONFIG_FILENAME] as
+    | { content?: string; raw_url?: string; truncated?: boolean }
+    | undefined
+  if (!file) throw new Error(`El Gist no contiene ${CONFIG_FILENAME}`)
+  const content =
+    file.truncated || !file.content
+      ? await fetchRawText(file.raw_url || '')
+      : file.content
   return normalizeConfig(JSON.parse(content))
 }
 
