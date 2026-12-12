@@ -1,6 +1,7 @@
 'use client'
 
-import '@/lib/android-bridge'
+import { isAndroidPlatform, subscribeToPlatform } from '@/lib/android-bridge'
+import { trackJoin, trackLogin } from '@/lib/telemetry'
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
 import { ArrowDown, ArrowUp, Download, Gamepad2, Pin, Play, Plus, Settings, Shield, Users, Wand2, X } from 'lucide-react'
@@ -10,10 +11,18 @@ import { ProfileModal } from '@/components/profile-modal'
 import { PlayProperties } from '@/components/play-customizer'
 import { PlayButtonFace } from '@/components/play-button-face'
 import { ServerAddModal } from '@/components/server-add-modal'
+import { InstanceCodeModal } from '@/components/instance-code-modal'
+import {
+  findInstanceByCode,
+  isValidInstanceCode,
+  loadUnlockedInstanceIds,
+  normalizeInstanceCode,
+  saveUnlockedInstanceIds,
+} from '@/lib/instance-codes'
 import { SettingsModal, type SettingsTab } from '@/components/settings-modal'
 import { SkinFace } from '@/components/skin-face'
-import { ToastHost } from '@/components/toast-host'
 import { clearDiscordActivity, setDiscordActivity, setDiscordEnabled } from '@/lib/discord'
+import { publicPictureUrl } from '@/lib/presence-image'
 import { EkoSettings, applyAppearance, loadSettings, normalizeSettings, saveSettings } from '@/lib/settings'
 import { installUiSounds } from '@/lib/sfx'
 import { ContextMenu, contextMenuIcons } from '@/components/context-menu'
@@ -26,9 +35,10 @@ import {
   type AdminConfig,
 } from '@/lib/admin-config'
 import { loadFriends } from '@/lib/social-store'
-import { ensureJoinedAt } from '@/lib/profiles'
-import { notifyDownloadFinished, notifyNewInstanceAvailable } from '@/lib/notifications'
+import { ensureJoinedAt, getProfile, mergeCloudProfiles, saveProfile } from '@/lib/profiles'
+import { publishLocalSkins } from '@/lib/skins'
 import { deleteAddonBlob, loadAddonBlob } from '@/lib/addon-store'
+import { uploadPack } from '@/lib/pack-cloud'
 import {
   CustomServer,
   type ServerAddon,
@@ -46,8 +56,17 @@ import {
   setVaultErrorHandler,
   unlockServerVault,
 } from '@/lib/servers'
-import { clearStoredSession, persistSession, restoreSession } from '@/lib/account-store'
-import { applyRemoteChange, fetchFreshConfig, isRemoteSyncEnabled, mergeInstanceLists } from '@/lib/remote-config'
+import { clearStoredSession, persistSession, restoreSession, syncLocalAccountsToCloud } from '@/lib/account-store'
+import {
+  applyRemoteChange,
+  ensureRemoteTokenLoaded,
+  fetchFreshConfig,
+  fetchStaffConfig,
+  isRemoteSyncEnabled,
+  mergeInstanceLists,
+} from '@/lib/remote-config'
+import { isCloudWritable, isRelayEnabled, relayPost } from '@/lib/relay'
+import { decryptJson, encryptJson } from '@/lib/secure-crypto'
 import {
   type PlayButtonConfig,
   normalizePlayButton,
@@ -56,10 +75,52 @@ import {
   playButtonStyle,
 } from '@/lib/play-button'
 
-const loadingBatImage = './kafer-logo-mask.svg'
-const loadingBackground = './kafer-bg.svg'
-const defaultBackground = './kafer-menu-bg.png'
+const loadingBatImage = './kp-logo.webp'
+const loadingBackground = './kp-bg.webp'
 const profileKey = 'eko.profile'
+const pendingInstancesKey = 'kafer.pending.instances'
+
+/** Cambios de instancias (altas o borrados) que la nube todavía no confirmó. */
+function loadPendingInstances(): CustomServer[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = window.localStorage.getItem(pendingInstancesKey)
+    const parsed = raw ? (JSON.parse(raw) as unknown) : []
+    if (!Array.isArray(parsed)) return []
+    return (parsed as CustomServer[]).filter((entry) => entry && typeof entry.id === 'string' && entry.id)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * ¿Vale la pena reintentar este fallo al publicar?
+ *
+ * Solo los fallos de red (sin respuesta), los tiempos de espera, el límite de
+ * peticiones y las caídas del servidor. Un 413 por un banner demasiado grande
+ * o un 403 sin permiso no cambian por insistir: antes la cola los resubía cada
+ * 30 s con todos sus megas.
+ */
+function isTransientPublishError(error: unknown): boolean {
+  const status = Number((error as { status?: unknown } | null)?.status) || 0
+  if (status > 0) return status === 408 || status === 425 || status === 429 || status >= 500
+  const message = String((error as { message?: unknown } | null)?.message ?? error ?? '').toLowerCase()
+  if (/http[- ]?5\d\d/.test(message)) return true
+  if (/http[- ]?4\d\d|payload-too-large|not-admin|forbidden|unauthorized|bad-request|method-not-allowed/.test(message)) {
+    return false
+  }
+  // Sin código: un error de fetch ("Failed to fetch", "Load failed", abortado
+  // por tiempo) sí se reintenta.
+  return /failed to fetch|network|load failed|time(d)? ?out|timed out|abort|offline|connection|econn|fetch/.test(message)
+}
+
+function savePendingInstances(list: CustomServer[]) {
+  if (typeof window === 'undefined') return
+  try {
+    if (list.length === 0) window.localStorage.removeItem(pendingInstancesKey)
+    else window.localStorage.setItem(pendingInstancesKey, JSON.stringify(list))
+  } catch {}
+}
 
 // Abre enlaces fuera del launcher. En Electron pasa por el proceso principal
 // (que valida el dominio); en web usa una pestaña nueva.
@@ -70,6 +131,66 @@ function openExternalUrl(url: string) {
     return
   }
   window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+/** Serializa un valor con las claves ordenadas (para comparar sin falsos negativos). */
+function canonicalValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalValue).join(',')}]`
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    const body = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalValue(record[key])}`)
+      .join(',')
+    return `{${body}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
+/**
+ * Huella de una instancia con los campos que sincroniza la nube, normalizados
+ * como lo hace el relay (los `false`/vacíos se omiten). Así una copia local y
+ * la de la nube que solo difieren en campos que el relay descarta comparan igual.
+ */
+function instanceSignature(entry: CustomServer): string {
+  const text = (value: unknown) => (String(value ?? '').trim() || null)
+  return canonicalValue({
+    name: text(entry.name),
+    ip: text(entry.ip),
+    port: text(entry.port) || '19132',
+    banner: text(entry.banner),
+    icon: text(entry.icon),
+    description: text(entry.description),
+    background: text(entry.background),
+    available: entry.available === false ? false : null,
+    pinned: entry.pinned ? true : null,
+    buttonColor: entry.buttonColor ? String(entry.buttonColor).toLowerCase() : null,
+    button: entry.button ?? null,
+    addons: entry.addons && entry.addons.length > 0 ? entry.addons : entry.addon ?? null,
+    deletedAt: text(entry.deletedAt),
+  })
+}
+
+/**
+ * Instancias públicas de este equipo que la nube no tiene (o que cambiaron
+ * aquí después del último cambio remoto). Las demás no se suben.
+ */
+function pendingPublicInstances(local: CustomServer[], cloud: CustomServer[]): CustomServer[] {
+  const byId = new Map(cloud.map((entry) => [entry.id, entry]))
+  return local.filter((entry) => {
+    if (entry.deletedAt) return false
+    const remote = byId.get(entry.id)
+    if (!remote) return true
+    // Una tombstone remota gana siempre: reenviar la instancia no la revive.
+    if (remote.deletedAt) return false
+    const localAt = Date.parse(entry.updatedAt || '') || 0
+    const remoteAt = Date.parse(remote.updatedAt || '') || 0
+    if (localAt > remoteAt) return true
+    if (localAt < remoteAt) return false
+    // Misma fecha: solo se sube si el contenido difiere de verdad.
+    return instanceSignature(entry) !== instanceSignature(remote)
+  })
 }
 
 // Pantalla de arranque: el logo aparece hueco, se rellena como una barra y, al
@@ -110,11 +231,16 @@ function LoadingScreen({ duration, onFilled }: { duration: number | null; onFill
     if (exitTimer.current) window.clearTimeout(exitTimer.current)
   }, [])
 
-  const fillMask = { maskImage: `url(${loadingBatImage})` } as CSSProperties
-  const ringMask = {
-    maskImage: `url(${loadingBatImage}), url(${loadingBatImage})`,
-    maskSize: 'contain, 96% 96%',
-    maskComposite: 'exclude',
+  // El logo hace de silueta hueca y el color sube por dentro como agua.
+  const logoMask = {
+    maskImage: `url(${loadingBatImage})`,
+    maskRepeat: 'no-repeat',
+    maskSize: 'contain',
+    maskPosition: 'center',
+    WebkitMaskImage: `url(${loadingBatImage})`,
+    WebkitMaskRepeat: 'no-repeat',
+    WebkitMaskSize: 'contain',
+    WebkitMaskPosition: 'center',
   } as CSSProperties
 
   return (
@@ -125,7 +251,7 @@ function LoadingScreen({ duration, onFilled }: { duration: number | null; onFill
     >
       <div
         className="loading-stage"
-        style={duration ? ({ '--boot-duration': `${duration}ms` } as CSSProperties) : undefined}
+        style={{ '--boot-duration': `${duration ?? 4000}ms` } as CSSProperties}
       >
         <div
           className="loading-logo"
@@ -133,21 +259,18 @@ function LoadingScreen({ duration, onFilled }: { duration: number | null; onFill
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuetext={filled ? '100%' : undefined}
+          style={logoMask}
         >
-          <span className="loading-logo-hollow" aria-hidden="true" style={ringMask} />
+          <span className="loading-logo-empty" aria-hidden="true" />
           <span
             className="loading-logo-fill"
             aria-hidden="true"
-            style={fillMask}
             onAnimationEnd={(event) => {
-              if (event.animationName === 'loading-fill') markFilled()
+              if (event.animationName === 'loading-water-fill') markFilled()
             }}
           />
-          <span className="loading-logo-glow" aria-hidden="true" style={fillMask} />
+          <span className="loading-logo-surface" aria-hidden="true" />
         </div>
-        <span className="loading-bar" aria-hidden="true">
-          <span className="loading-bar-fill" />
-        </span>
         <span className={`loading-label${filled && onFilled ? ' is-visible' : ''}`} role="status" aria-live="polite">
           {filled && onFilled ? 'Iniciando Launcher' : ''}
         </span>
@@ -163,7 +286,6 @@ type LauncherServer = {
   image: string
   icon?: string
   status: 'online' | 'offline'
-  players: number
   ping: string
   custom?: boolean
   ip?: string
@@ -178,6 +300,18 @@ type LauncherServer = {
   addons?: ServerAddon[]
 }
 
+/**
+ * Imagen grande del rich presence: la de la instancia (icono, banner o fondo) y,
+ * si no hay ninguna que Discord pueda mostrar, el logo de la app.
+ */
+async function presencePicture(server?: LauncherServer | null): Promise<string> {
+  for (const candidate of [server?.icon, server?.image, server?.background]) {
+    const url = await publicPictureUrl(candidate)
+    if (url) return url
+  }
+  return 'logo'
+}
+
 function ServerDots() {
   return (
     <span className="server-dots" aria-hidden="true">
@@ -190,19 +324,21 @@ function ServerDots() {
 
 export default function Page() {
   const [screen, setScreen] = useState<'loading' | 'access' | 'launcher'>('loading')
-  // Duración aleatoria por arranque (2–9,7 s) generada en el cliente. La animación
-  // del logo y la entrada a la app usan este mismo valor.
+  // Duración por arranque (4–6,5 s): la animación del logo se ve con calma y
+  // luego quedan 2 s más de "Iniciando Launcher" antes de entrar al menú.
   const [bootDuration, setBootDuration] = useState<number | null>(null)
   const [bootTarget, setBootTarget] = useState<'access' | 'launcher' | null>(null)
   const [logoFilled, setLogoFilled] = useState(false)
   const handleLogoFilled = useCallback(() => setLogoFilled(true), [])
   useEffect(() => {
-    setBootDuration(2000 + Math.random() * 7700)
+    setBootDuration(4000 + Math.random() * 2500)
   }, [])
   const [showServers, setShowServers] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const [showAddServer, setShowAddServer] = useState(false)
+  const [showCodeModal, setShowCodeModal] = useState(false)
+  const [unlockedIds, setUnlockedIds] = useState<string[]>(() => loadUnlockedInstanceIds())
   const [editingButtonId, setEditingButtonId] = useState<string | null>(null)
   const [buttonDraft, setButtonDraft] = useState<PlayButtonConfig | null>(null)
   // Vista previa del botón mientras se personaliza desde el creador de instancias.
@@ -222,36 +358,67 @@ export default function Page() {
   )
   const [customServers, setCustomServers] = useState<CustomServer[]>(() => loadCustomServers())
   const customServersRef = useRef<CustomServer[]>(customServers)
-  // Instancias ya vistas: sirve para avisar solo de las realmente nuevas.
-  const seenInstancesRef = useRef<Set<string> | null>(null)
+  // Última copia de la nube aplicada: evita re-crear la lista (y reiniciar el
+  // ping) cuando el sondeo trae exactamente el mismo documento.
+  const configSignatureRef = useRef('')
+  // Último staff leído por el endpoint ligero (admins y baneos).
+  const staffRef = useRef<{ admins: string[]; bans: AdminConfig['bans'] } | null>(null)
+  const staffSignatureRef = useRef('')
+  // Firma del documento completo (instancias/perfiles) leído por el relay.
+  const fullSignatureRef = useRef('')
   const [editingServer, setEditingServer] = useState<CustomServer | null>(null)
   const [playing, setPlaying] = useState<string | null>(null)
-  const [downloaded, setDownloaded] = useState(false)
-  const [addonBusy, setAddonBusy] = useState(false)
-  const [addonTick, setAddonTick] = useState(0)
   const [toast, setToast] = useState<{ id: number; message: string; kind: 'error' | 'info' } | null>(null)
   const [joining, setJoining] = useState(false)
+  // Android: los packs los descarga Minecraft al entrar. PC: se instalan solos.
+  const [androidUI, setAndroidUI] = useState(isAndroidPlatform)
+  const [addonBusy, setAddonBusy] = useState(false)
+  const [addonTick, setAddonTick] = useState(0)
   const [profile, setProfile] = useState<AuthProfile>({ gamertag: '', email: '', isAdmin: false })
   const [settings, setSettings] = useState<EkoSettings>(() => loadSettings())
   const [settingsPreview, setSettingsPreview] = useState<EkoSettings | null>(null)
   const [avatarRefreshKey, setAvatarRefreshKey] = useState(() => Date.now())
   const [localSkin, setLocalSkin] = useState<string | null>(null)
+  const publishedSkinRef = useRef('')
+  const publishedSkinsRef = useRef('')
   const [showAdmin, setShowAdmin] = useState(false)
   const [remoteConfig, setRemoteConfig] = useState<AdminConfig>(() => loadCachedConfig())
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; server: LauncherServer } | null>(null)
+  // Baúl cifrado de instancias privadas: clave/cuenta para sincronizarlo.
+  const vaultKeyRef = useRef<CryptoKey | null>(null)
+  const vaultOwnerRef = useRef('')
+  const vaultSigRef = useRef('')
+  const vaultMergedRef = useRef(false)
+  const vaultHasRemoteRef = useRef(false)
+  const vaultLocalSigRef = useRef('')
+  const vaultTimerRef = useRef<number | null>(null)
 
   // Vista previa en vivo: mientras el modal de ajustes está abierto se usa el borrador.
   const view = settingsPreview ?? settings
 
-  // Instancias compartidas por la nube (fuera quedan las tombstones de borrado).
+  const gamertag = profile.gamertag
+  const isAdmin = profile.isAdmin || isConfigAdmin(remoteConfig, gamertag)
+  // Instancias del catálogo privado: solo se ven las que este usuario ha
+  // desbloqueado con su código (un administrador ve todas para gestionarlas).
   const sharedServers = useMemo(
-    () => normalizeServers(remoteConfig.instances).filter((entry) => !entry.deletedAt && !entry.private),
-    [remoteConfig],
+    () =>
+      normalizeServers(remoteConfig.instances).filter(
+        (entry) => !entry.deletedAt && (isAdmin || unlockedIds.includes(entry.id)),
+      ),
+    [remoteConfig, isAdmin, unlockedIds],
   )
   const sharedIds = useMemo(() => new Set(sharedServers.map((entry) => entry.id)), [sharedServers])
+  // Códigos ya usados en la nube: se evitan al generar uno nuevo.
+  const knownCodes = useMemo(
+    () =>
+      normalizeServers(remoteConfig.instances)
+        .map((entry) => entry.code)
+        .filter((code): code is string => Boolean(code)),
+    [remoteConfig],
+  )
   // Vista combinada: lo compartido manda y lo personal se añade detrás.
   const mergedServers = useMemo(() => {
-    const personal = customServers.filter((entry) => !sharedIds.has(entry.id))
+    const personal = customServers.filter((entry) => !sharedIds.has(entry.id) && !entry.deletedAt)
     return [...sharedServers, ...personal]
   }, [sharedServers, customServers, sharedIds])
 
@@ -266,7 +433,6 @@ export default function Page() {
           image: server.banner,
           icon: server.icon,
           status: server.available === false ? ('offline' as const) : ('online' as const),
-          players: 0,
           ping: '—',
           custom: true,
           ip: server.ip,
@@ -289,6 +455,7 @@ export default function Page() {
       ? buttonDraft
       : buttonPreview?.config ?? playButtonForServer(server)
   const activeButtonFallback = buttonPreview?.fallbackColor ?? server?.buttonColor
+  // Packs: solo el launcher de PC los instala en la caché de Minecraft.
   const serverPackList = server ? serverAddons(server) : []
   const addonReady = useMemo(() => {
     if (!server) return true
@@ -296,23 +463,31 @@ export default function Page() {
     if (packs.length === 0) return true
     return isAddonInstalled(server.id, addonVersion(server))
   }, [server, addonTick])
-  const needsAddon = serverPackList.length > 0 && !addonReady
-  const gamertag = profile.gamertag
-  const isAdmin = profile.isAdmin || isConfigAdmin(remoteConfig, gamertag)
+  // Faltan packs (instancia nueva o packs actualizados): hay que pulsar DESCARGAR.
+  const needsAddon = !androidUI && serverPackList.length > 0 && !addonReady
+
+  useEffect(() => {
+    const sync = () => setAndroidUI(isAndroidPlatform())
+    sync()
+    return subscribeToPlatform(sync)
+  }, [])
+
+  
   const ban = useMemo(() => banFor(remoteConfig, profile), [remoteConfig, profile])
   // Barra lateral: 1 icono que cambia con la selección; solo se acumulan las instancias donde picaste JUGAR.
   const joinedServers = quick
     .map((item) => allServers.find((entry) => entry.id === item.id))
     .filter((entry): entry is LauncherServer => Boolean(entry))
+  // Sin tope: la barra lateral tiene su propio scroll para que las instancias
+  // extra no desaparezcan cuando hay más de tres.
   const quickServers = [
     ...(server && !joinedServers.some((item) => item.id === server.id) ? [server] : []),
     ...joinedServers,
-  ].slice(0, 3)
+  ]
   const ownProfile = Boolean(profileGamertag && profileGamertag.toLowerCase() === gamertag.toLowerCase())
 
   // Ping RakNet real (UDP) de las instancias: online, jugadores y latencia.
-  const [pings, setPings] = useState<Record<string, { online: boolean; players?: number; maxPlayers?: number; latency?: number; playersUnknown?: boolean; aternosPanel?: boolean }>>({})
-  const [aternosNeedsLogin, setAternosNeedsLogin] = useState(false)
+  const [pings, setPings] = useState<Record<string, { online: boolean; latency?: number; definitive?: boolean }>>({})
 
   // Aviso flotante pequeño: sube y se desvanece.
   useEffect(() => {
@@ -329,31 +504,291 @@ export default function Page() {
     customServersRef.current = mergedServers
   }, [mergedServers])
 
+  // Cambios de instancias aún sin confirmar por la nube. Se guardan en el
+  // equipo y se reintentan: antes, si el relay fallaba o el sondeo de 30 s
+  // llegaba antes que la escritura, el alta desaparecía o el borrado volvía.
+  const pendingInstancesRef = useRef<CustomServer[]>(loadPendingInstances())
+  // Reintentos de la cola: espera creciente solo para fallos de red.
+  const pendingFlushRef = useRef<{ failures: number; nextAt: number }>({ failures: 0, nextAt: 0 })
+  // Último error permanente ya avisado (para no repetir el aviso cada vez).
+  const pendingNoticeRef = useRef('')
+
+  function rememberPendingInstances(list: CustomServer[]) {
+    const byId = new Map(pendingInstancesRef.current.map((entry) => [entry.id, entry]))
+    for (const entry of list) byId.set(entry.id, entry)
+    pendingInstancesRef.current = [...byId.values()]
+    savePendingInstances(pendingInstancesRef.current)
+  }
+
+  /** Publica instancias y las mantiene en cola hasta que la nube confirma. */
+  async function publishInstances(list: CustomServer[]): Promise<AdminConfig> {
+    rememberPendingInstances(list)
+    const config = await publishShared(await withCloudPacks(list))
+    const done = new Set(list.map((entry) => entry.id))
+    pendingInstancesRef.current = pendingInstancesRef.current.filter((entry) => !done.has(entry.id))
+    savePendingInstances(pendingInstancesRef.current)
+    return config
+  }
+
+  /**
+ * Reintenta los cambios pendientes, pero solo si el último fallo fue de red y
+ * ya pasó la espera (30 s, 60 s, 120 s… hasta 5 min). Un error permanente se
+ * descarta: insistir con un banner de varios MB no arregla nada y gasta datos.
+ */
+  async function flushPendingInstances() {
+    if (!isAdmin || !isCloudWritable()) return
+    const pending = pendingInstancesRef.current
+    if (pending.length === 0) {
+      pendingFlushRef.current = { failures: 0, nextAt: 0 }
+      pendingNoticeRef.current = ''
+      return
+    }
+    if (Date.now() < pendingFlushRef.current.nextAt) return
+    try {
+      const config = await publishInstances(pending)
+      pendingFlushRef.current = { failures: 0, nextAt: 0 }
+      pendingNoticeRef.current = ''
+      setRemoteConfig(config)
+      saveCachedConfig(config)
+    } catch (error) {
+      if (!isTransientPublishError(error)) {
+        abandonPendingInstances(error)
+        return
+      }
+      const failures = pendingFlushRef.current.failures + 1
+      const wait = Math.min(30_000 * 2 ** (failures - 1), 300_000)
+      pendingFlushRef.current = { failures, nextAt: Date.now() + wait }
+    }
+  }
+
   /** Publica la lista compartida completa (con fusión anti-pérdidas).
    *  Las instancias privadas nunca se publican. */
   function publishShared(view: CustomServer[]) {
-    const publicView = view.filter((entry) => !entry.private)
+    if (isRelayEnabled()) {
+      return relayPost('/v1/instances', { instances: view }).then((result) => {
+        if (!result.ok || !result.config) {
+          // El código HTTP viaja con el error para saber si se puede reintentar.
+          const failure = new Error(result.error || 'relay-error') as Error & { status?: number }
+          failure.status = result.status
+          throw failure
+        }
+        return result.config
+      })
+    }
     return applyRemoteChange((doc) => ({
       ...doc,
-      instances: mergeInstanceLists(publicView, doc.instances || []),
+      instances: mergeInstanceLists(view, doc.instances || []),
     }))
+  }
+
+  /**
+ * Saca de la cola los cambios que la nube rechaza siempre (banner enorme,
+ * falta de permiso…) para que dejen de subirse en cada sondeo, y avisa una
+ * sola vez por motivo.
+ */
+  function abandonPendingInstances(error: unknown) {
+    pendingInstancesRef.current = []
+    savePendingInstances([])
+    pendingFlushRef.current = { failures: 0, nextAt: 0 }
+    const message = String((error as { message?: unknown } | null)?.message ?? error ?? '')
+    if (pendingNoticeRef.current === message) return
+    pendingNoticeRef.current = message
+    if (/payload-too-large|413/i.test(message)) {
+      showToast('Una instancia pesa demasiado para sincronizarse. Reduce su banner o icono.', 'error')
+    } else {
+      showToast('La nube rechazó un cambio de instancia; no se reintentará.', 'error')
+    }
+  }
+
+  /**
+ * Sube a la nube solo las instancias públicas que la nube no tiene o que
+ * cambiaron aquí (por ejemplo, creadas antes de que existiera el relay). Antes
+ * se reenviaban todas en cada login, con sus banners de varios MB, aunque el
+ * relay respondiera `changed:false`.
+ */
+  async function publishLocalPublicInstances(cloud?: AdminConfig | null) {
+    // Solo un administrador publica el catálogo; los jugadores no crean ni
+    // comparten instancias.
+    if (!isAdmin || !isCloudWritable()) return
+    const local = loadCustomServers().filter((entry) => !entry.deletedAt)
+    if (local.length === 0) return
+    try {
+      // `undefined` = nadie leyó la nube aún; `null` = la lectura falló.
+      const known = cloud === undefined ? await fetchFreshConfig().catch(() => null) : cloud
+      const pending = pendingPublicInstances(local, normalizeServers((known || loadCachedConfig()).instances))
+      // Instancias cuyos packs solo viven en este equipo: se suben y se
+      // republican para que el resto de dispositivos los baje solo.
+      const needsUpload = local.filter((entry) =>
+        serverAddons(entry).some((pack) => pack.fileId && !pack.url),
+      )
+      const publishList = [
+        ...pending,
+        ...needsUpload.filter((entry) => !pending.some((item) => item.id === entry.id)),
+      ]
+      if (publishList.length === 0) return
+      const config = await publishInstances(publishList)
+      setRemoteConfig(config)
+      saveCachedConfig(config)
+    } catch (error) {
+      // Los fallos de red siguen en cola y se reintentan con espera; un rechazo
+      // permanente (413 por banner grande, 403 sin permiso) se avisa una vez y
+      // sale de la cola para no volver a subir sus megas.
+      if (!isTransientPublishError(error)) abandonPendingInstances(error)
+    }
+  }
+
+  /** Publica el baúl cifrado de instancias privadas de esta cuenta. */
+  async function publishPrivateVault() {
+    const key = vaultKeyRef.current
+    const owner = vaultOwnerRef.current
+    if (!key || !owner || !isCloudWritable()) return
+    try {
+      // Antes de subir nada, se recupera lo que otros equipos hayan guardado.
+      if (!vaultMergedRef.current) {
+        const fresh = (await fetchFreshConfig().catch(() => null)) || loadCachedConfig()
+        await mergePrivateVault(fresh)
+      }
+      const privates = loadCustomServers().filter((entry) => entry.private)
+      const plainSignature = JSON.stringify(privates)
+      // Sin privadas (ni baúl previo) no hay nada que subir: no se toca el Gist.
+      if (privates.length === 0 && !vaultHasRemoteRef.current) return
+      if (vaultHasRemoteRef.current && plainSignature === vaultLocalSigRef.current) return
+      const payload = await encryptJson(key, privates, `kafer.private:${owner.toLowerCase()}`)
+      const result = await relayPost('/v1/vault', {
+        owner,
+        updatedAt: new Date().toISOString(),
+        payload,
+      })
+      if (result.ok && result.config) {
+        vaultLocalSigRef.current = plainSignature
+        vaultHasRemoteRef.current = true
+        setRemoteConfig(result.config)
+        saveCachedConfig(result.config)
+      }
+    } catch {}
+  }
+
+  function schedulePrivateVaultSync() {
+    if (!vaultKeyRef.current) return
+    if (vaultTimerRef.current) window.clearTimeout(vaultTimerRef.current)
+    vaultTimerRef.current = window.setTimeout(() => {
+      vaultTimerRef.current = null
+      void publishPrivateVault()
+    }, 900)
+  }
+
+  /**
+   * Fusiona el baúl de privadas que viene de la nube (cifrado con la clave de
+   * la cuenta) con el de este equipo. Así una instancia privada creada en PC
+   * aparece también en Android sin publicar su IP en claro.
+   */
+  async function mergePrivateVault(config: AdminConfig) {
+    const key = vaultKeyRef.current
+    const owner = vaultOwnerRef.current.trim().toLowerCase()
+    if (!key || !owner) return
+    const remote = (config.vaults || []).find((entry) => entry.owner.trim().toLowerCase() === owner)
+    vaultHasRemoteRef.current = Boolean(remote)
+    if (!remote) {
+      vaultMergedRef.current = true
+      return
+    }
+    const signature = `${remote.updatedAt}|${remote.payload.data.length}`
+    if (signature === vaultSigRef.current) {
+      vaultMergedRef.current = true
+      return
+    }
+    try {
+      const list = await decryptJson<unknown>(key, remote.payload, `kafer.private:${owner}`)
+      const remoteServers = normalizeServers(list).filter((entry) => entry.private)
+      const local = loadCustomServers()
+      const byId = new Map(local.map((entry) => [entry.id, entry]))
+      for (const entry of remoteServers) {
+        const current = byId.get(entry.id)
+        if (!current) {
+          byId.set(entry.id, entry)
+          continue
+        }
+        const currentDeleted = Boolean(current.deletedAt)
+        const nextDeleted = Boolean(entry.deletedAt)
+        if (currentDeleted || nextDeleted) {
+          if (currentDeleted && nextDeleted) {
+            if (String(entry.deletedAt) >= String(current.deletedAt)) byId.set(entry.id, entry)
+          } else if (nextDeleted) {
+            byId.set(entry.id, entry)
+          }
+          continue
+        }
+        if ((Date.parse(entry.updatedAt || '') || 0) >= (Date.parse(current.updatedAt || '') || 0)) {
+          byId.set(entry.id, entry)
+        }
+      }
+      saveCustomServers([...byId.values()])
+      setCustomServers(loadCustomServers())
+      vaultSigRef.current = signature
+      vaultLocalSigRef.current = JSON.stringify(loadCustomServers().filter((entry) => entry.private))
+      vaultMergedRef.current = true
+    } catch {
+      // Clave distinta o baúl corrupto: se reintenta en la próxima sync.
+    }
+  }
+
+  /** Al entrar: recupera el baúl privado de la nube y publica lo local. */
+  async function syncAfterLogin() {
+    // Una sola lectura de la nube: sirve al baúl privado y al diff de instancias.
+    let cloud: AdminConfig | null | undefined
+    if (vaultKeyRef.current || isCloudWritable()) {
+      cloud = await fetchFreshConfig().catch(() => null)
+    }
+    if (vaultKeyRef.current) await mergePrivateVault(cloud || loadCachedConfig())
+    await Promise.all([publishLocalPublicInstances(cloud), publishPrivateVault()])
   }
 
   /** Marca una instancia compartida como borrada para todos los equipos. */
   function removeSharedInstance(instance: CustomServer) {
-    return applyRemoteChange((doc) => ({
-      ...doc,
-      instances: mergeInstanceLists(
-        [{ ...instance, deletedAt: new Date().toISOString() }],
-        doc.instances || [],
-      ),
-    }))
+    const tombstone: CustomServer = { ...instance, deletedAt: new Date().toISOString() }
+    // También pasa por la cola: si la red falla, el borrado se reintenta en vez
+    // de reaparecer a los 30 s con la próxima lectura de la nube.
+    return publishInstances([tombstone])
   }
 
   /**
    * Persiste la lista combinada: lo personal al baúl de este equipo y lo
    * compartido a la nube (con actualización optimista de la vista).
    */
+  // Packs ya subidos en esta sesión: evita resubir en cada guardado.
+  const packedCloudRef = useRef<Set<string>>(new Set())
+
+  /**
+   * Sube al relay los packs que aún son solo de este dispositivo y devuelve la
+   * lista con su URL, para que la instancia los lleve consigo a todos lados.
+   */
+  async function withCloudPacks(list: CustomServer[]): Promise<CustomServer[]> {
+    if (!isRelayEnabled()) return list
+    return Promise.all(
+      list.map(async (entry) => {
+        const packs = serverAddons(entry)
+        const pending = packs.some((pack) => pack.fileId && !pack.url && !packedCloudRef.current.has(pack.fileId))
+        if (!pending) return entry
+        const next = await Promise.all(
+          packs.map(async (pack) => {
+            const fileId = pack.fileId
+            if (!fileId || pack.url || packedCloudRef.current.has(fileId)) return pack
+            const blob = await loadAddonBlob(fileId).catch(() => null)
+            if (!blob || blob.size === 0) return pack
+            try {
+              const remote = await uploadPack(blob, pack.fileName || `${pack.name || 'pack'}.mcaddon`)
+              packedCloudRef.current.add(fileId)
+              return { ...pack, url: remote.url, sha256: remote.sha256, size: remote.size || pack.size }
+            } catch {
+              return pack
+            }
+          }),
+        )
+        return { ...entry, addons: next, addon: next[0] ?? entry.addon }
+      }),
+    )
+  }
+
   function commitServers(nextMerged: CustomServer[], changedIds: Set<string>): boolean {
     const now = new Date().toISOString()
     const stamped = nextMerged.map((entry) =>
@@ -362,22 +797,29 @@ export default function Page() {
     customServersRef.current = stamped
     // Las privadas van SIEMPRE al baúl local; las públicas, a la nube.
     const nextPersonal = stamped.filter((entry) => entry.private || !sharedIds.has(entry.id))
-    const nextShared = stamped.filter((entry) => !entry.private && sharedIds.has(entry.id))
+    // Se publican las instancias públicas editadas y también las que todavía no
+    // estaban en la nube: antes se quedaban para siempre en el equipo donde se
+    // creaban y por eso PC y Android mostraban listas distintas.
+    const changedShared = stamped.filter(
+      (entry) => changedIds.has(entry.id) || !sharedIds.has(entry.id),
+    )
     setCustomServers(nextPersonal)
     const stored = saveCustomServers(nextPersonal)
-    if (isRemoteSyncEnabled() && sharedIds.size > 0) {
-      // Si una instancia pública se volvió privada, se saca de la nube.
-      const tombstones = stamped
-        .filter((entry) => entry.private && sharedIds.has(entry.id))
-        .map((entry) => ({ ...entry, deletedAt: now }))
-      const publishList = [...nextShared, ...tombstones]
+    if (stamped.some((entry) => entry.private && changedIds.has(entry.id))) schedulePrivateVaultSync()
+    if (isAdmin && isCloudWritable() && changedShared.length > 0) {
+      const publishList = [...changedShared]
       setRemoteConfig((current) => ({
         ...current,
         instances: mergeInstanceLists(publishList, current.instances || []),
       }))
-      void publishShared(publishList)
+      void publishInstances(publishList)
         .then((config) => setRemoteConfig(config))
-        .catch(() => showToast('No se pudo sincronizar el cambio con la nube.'))
+        .catch((error: unknown) => {
+          // Un rechazo permanente sale de la cola y se avisa una sola vez; un
+          // fallo de red se queda pendiente y se reintenta con espera.
+          if (isTransientPublishError(error)) showToast('No se pudo sincronizar el cambio con la nube.')
+          else abandonPendingInstances(error)
+        })
     }
     return stored
   }
@@ -410,32 +852,18 @@ export default function Page() {
       if (running) return
       running = true
       try {
-        const results: Record<string, { online: boolean; players?: number; maxPlayers?: number; latency?: number; playersUnknown?: boolean; aternosPanel?: boolean }> = {}
+        const results: Record<string, { online: boolean; latency?: number; definitive?: boolean }> = {}
         await Promise.allSettled(
           allServers.map(async (entry) => {
             try {
-              const host = String(entry.ip || '').toLowerCase()
-              const isAternos = host.endsWith('aternos.me')
-              const aternosResult = isAternos ? await window.ekoLauncher?.aternosStatus?.({ host }) : null
+              // El ping ya distingue un servidor encendido del proxy dormido de
+              // Aternos ("This server is offline."), así que manda él solo.
               const result = await window.ekoLauncher?.pingServer?.({ ip: entry.ip || '', port: entry.port || 19132 })
-              let merged: { online: boolean; players?: number; maxPlayers?: number; latency?: number; playersUnknown?: boolean; aternosPanel?: boolean } | null = null
-              if (result?.online) {
-                merged = { online: true, players: result.players || 0, maxPlayers: result.maxPlayers || 0, latency: result.latencyMs || undefined, playersUnknown: result.playersUnknown }
+              results[entry.id] = {
+                online: Boolean(result?.online),
+                latency: result?.latencyMs || undefined,
+                definitive: Boolean(result?.definitive),
               }
-              // Si el ping clásico no da un conteo válido, usamos el panel de la cuenta Aternos.
-              if (isAternos) {
-                if (aternosResult?.needsLogin) {
-                  if (!cancelled) setAternosNeedsLogin(true)
-                } else if (aternosResult?.pending || aternosResult?.error) {
-                  // La ventana oculta aún carga: no tocamos el estado conocido
-                } else if (aternosResult?.online) {
-                  merged = { online: true, players: aternosResult.players || 0, maxPlayers: aternosResult.maxPlayers || 0, aternosPanel: true }
-                } else if (aternosResult) {
-                  // El panel manda: si dice offline, el proxy responde 'Online' pero está dormido
-                  merged = { online: false, players: 0 }
-                }
-              }
-              results[entry.id] = merged || { online: false }
             } catch {
               results[entry.id] = { online: false }
             }
@@ -454,27 +882,35 @@ export default function Page() {
     }
   }, [screen, allServers])
 
-  const connectAternos = async () => {
-    const result = await window.ekoLauncher?.aternosLogin?.()
-    if (result?.ok) setAternosNeedsLogin(false)
-  }
-
 
   useEffect(() => {
     let cancelled = false
 
     async function boot() {
+      // Carga el token de administrador (si existe) antes de la primera sync.
+      await ensureRemoteTokenLoaded()
       const restored = await restoreSession()
+      trackLogin(restored ? 'sesión guardada restaurada' : 'sin sesión guardada')
       if (cancelled) return
 
       if (restored) {
+        // Repara cuentas antiguas que nunca se publicaron en la nube (builds
+        // sin configuración o sin token). Sin esto, móvil no las encuentra.
+        void syncLocalAccountsToCloud()
         const unlocked = await unlockServerVault(restored.gamertag.trim().toLowerCase(), restored.vaultKey)
         if (cancelled) return
         if (unlocked.ok) {
+          vaultKeyRef.current = restored.vaultKey
+          vaultOwnerRef.current = restored.gamertag
+          vaultMergedRef.current = false
+          vaultHasRemoteRef.current = false
+          vaultLocalSigRef.current = ''
           setProfile({ gamertag: restored.gamertag, email: '', isAdmin: restored.isAdmin })
           setCustomServers(loadCustomServers())
           setQuick(loadJoinedServerIds().map((id) => ({ id, pinned: true })))
-          ensureJoinedAt()
+          ensureJoinedAt(restored.gamertag)
+          // Recupera el baúl privado de la nube y sube lo que solo tenía este equipo.
+          void syncAfterLogin()
           if (!cancelled) setBootTarget('launcher')
           return
         }
@@ -506,43 +942,80 @@ export default function Page() {
 
   useEffect(() => installUiSounds(), [])
 
-  // Config de administración remota: se consulta cada 3 s vía API (siempre
-  // fresca) para que baneos, admins, códodos e instancias lleguen en vivo a
-  // todos los launchers. Los 304 (sin cambios) no consumen límite de API.
+  // Sincronización en vivo. El staff (admins y baneos) se sondea cada 3 s con
+  // `/v1/staff`, un JSON de unos pocos bytes: antes se pedía el documento
+  // completo (más de 10 MB por los banners de las instancias) y en el móvil la
+  // lectura se cortaba por tiempo, así que añadir o quitar un admin no se
+  // aplicaba nunca. El documento completo se relee cada 30 s para las
+  // instancias y los perfiles.
   useEffect(() => {
     let cancelled = false
-    async function sync() {
+    async function syncStaff() {
       try {
-        const config = await fetchFreshConfig()
-        if (!cancelled && config) {
-          const instances = normalizeServers(config.instances).filter((entry) => !entry.deletedAt && !entry.private)
-          const seen = seenInstancesRef.current
-          if (seen === null) {
-            // Primera sincronización: no se avisa de lo que ya existía.
-            seenInstancesRef.current = new Set(instances.map((entry) => entry.id))
-          } else {
-            const mine = (profile.gamertag || '').trim().toLowerCase()
-            for (const entry of instances) {
-              if (seen.has(entry.id)) continue
-              if ((entry.createdBy || '').trim().toLowerCase() === mine) continue
-              if (settings.notifyNewInstances) notifyNewInstanceAvailable(entry.name)
-            }
-            seenInstancesRef.current = new Set(instances.map((entry) => entry.id))
-          }
-          setRemoteConfig(config)
-          saveCachedConfig(config)
-        }
+        const staff = await fetchStaffConfig()
+        if (cancelled || !staff) return
+        const signature = JSON.stringify([staff.admins, staff.bans])
+        if (signature === staffSignatureRef.current) return
+        staffSignatureRef.current = signature
+        staffRef.current = staff
+        setRemoteConfig((current) => {
+          const next = { ...current, admins: staff.admins, bans: staff.bans }
+          saveCachedConfig(next)
+          return next
+        })
       } catch {
         // Sin conexión se mantiene la última copia conocida.
       }
     }
-    sync()
-    const timer = window.setInterval(sync, 3000)
+    async function syncFull() {
+      try {
+        const config = await fetchFreshConfig()
+        if (cancelled || !config) return
+        // Sin token la lectura es pública y no hay 304: si el documento no
+        // cambió, no se toca el estado (así el ping y los re-renders no se
+        // reinician).
+        const signature = `full:${JSON.stringify(config)}`
+        if (signature !== fullSignatureRef.current) {
+          fullSignatureRef.current = signature
+          const staff = staffRef.current
+          const base = staff ? { ...config, admins: staff.admins, bans: staff.bans } : config
+          // Un cambio local todavía sin confirmar nunca se pisa con el documento
+          // de la nube (antes la instancia recién creada "desaparecía").
+          const next = pendingInstancesRef.current.length
+            ? { ...base, instances: mergeInstanceLists(pendingInstancesRef.current, base.instances || []) }
+            : base
+          setRemoteConfig(next)
+          saveCachedConfig(next)
+          void mergePrivateVault(config)
+          mergeCloudProfiles(config.profiles)
+        }
+        void flushPendingInstances()
+      } catch {
+        // Sin conexión se mantiene la última copia conocida.
+      }
+    }
+    void syncStaff()
+    void syncFull()
+    const staffTimer = window.setInterval(syncStaff, 3000)
+    const fullTimer = window.setInterval(syncFull, 30000)
+    // Al volver a la app (móvil o PC) se relee en el acto: un cambio de staff
+    // hecho mientras estaba en segundo plano se aplica sin esperar el turno.
+    const kick = () => {
+      if (document.visibilityState === 'visible') {
+        void syncStaff()
+        void syncFull()
+      }
+    }
+    window.addEventListener('focus', kick)
+    document.addEventListener('visibilitychange', kick)
     return () => {
       cancelled = true
-      window.clearInterval(timer)
+      window.clearInterval(staffTimer)
+      window.clearInterval(fullTimer)
+      window.removeEventListener('focus', kick)
+      document.removeEventListener('visibilitychange', kick)
     }
-  }, [profile.gamertag, settings.notifyNewInstances])
+  }, [profile.gamertag])
 
   useEffect(() => {
     applyAppearance(view)
@@ -554,21 +1027,99 @@ export default function Page() {
   // Para llevarla a otro equipo se usa Exportar/Importar en el panel de admin.
 
   useEffect(() => {
+    // En Android no se lee ningún archivo del juego: la skin llega por gamertag.
+    if (isAndroidPlatform()) {
+      setLocalSkin(null)
+      return
+    }
     if (!profile.gamertag) {
       setLocalSkin(null)
       return
     }
     let active = true
-    window.ekoLauncher
-      ?.getLocalSkin?.({ xuid: profile.xuid })
-      .then((skin) => {
-        if (active) setLocalSkin(skin)
+    const read = () => {
+      window.ekoLauncher
+        ?.getLocalSkin?.({ xuid: profile.xuid })
+        .then((skin) => {
+          if (active) setLocalSkin(skin || null)
+        })
+        .catch(() => {})
+    }
+    read()
+    // En Android la textura vive en la carpeta de Minecraft: al volver de la
+    // pantalla de permisos (o al volver al juego) hay que leerla otra vez.
+    const retry = () => {
+      if (document.visibilityState === 'visible') read()
+    }
+    window.addEventListener('eko:native-app-state', retry)
+    document.addEventListener('visibilitychange', retry)
+    return () => {
+      active = false
+      window.removeEventListener('eko:native-app-state', retry)
+      document.removeEventListener('visibilitychange', retry)
+    }
+  }, [profile.gamertag, profile.xuid])
+
+  // La skin real de Minecraft de este equipo (PC) se publica en el perfil de la
+  // cuenta: Android no tiene el juego instalado y así muestra exactamente la
+  // misma cabeza en lugar de un avatar genérico de las APIs de skins.
+  useEffect(() => {
+    const tag = profile.gamertag.trim()
+    if (!tag || !localSkin) return
+    if (!localSkin.startsWith('data:image/png;base64,') || localSkin.length > 120_000) return
+    if (publishedSkinRef.current === localSkin) return
+    const existing = getProfile(tag)
+    if (existing?.skin === localSkin) {
+      publishedSkinRef.current = localSkin
+      return
+    }
+    publishedSkinRef.current = localSkin
+    saveProfile({
+      gamertag: tag,
+      bio: '',
+      ...(existing || {}),
+      skin: localSkin,
+      ...(profile.xuid ? { xuid: profile.xuid } : {}),
+    })
+  }, [profile.gamertag, profile.xuid, localSkin])
+
+  // Todas las skins de Minecraft de este PC (una por cuenta del juego) se
+  // publican en la nube: así el móvil pinta la skin real de cada cuenta y no
+  // depende de las APIs de skins de Java, que no tienen las de Bedrock.
+  useEffect(() => {
+    const bridge = window.ekoLauncher
+    const tag = profile.gamertag.trim()
+    if (!bridge?.getAllLocalSkins || !tag) return
+    let active = true
+    void bridge
+      .getAllLocalSkins()
+      .then(async (list) => {
+        if (!active || !Array.isArray(list) || list.length === 0) return
+        const signature = list
+          .map((entry) => `${entry.xuid || ''}:${entry.skin?.length || 0}`)
+          .join('|')
+        if (publishedSkinsRef.current === signature) return
+        publishedSkinsRef.current = signature
+        await publishLocalSkins(list, { gamertag: tag, xuid: profile.xuid }, remoteConfig.profiles)
       })
       .catch(() => {})
     return () => {
       active = false
     }
   }, [profile.gamertag, profile.xuid])
+
+  // Skin que publicó el PC de esta cuenta: es la ruta que usa Android para ver
+  // su skin (su `getLocalSkin` siempre devuelve null).
+  const cloudSkin = useMemo(() => {
+    const tag = profile.gamertag.trim().toLowerCase()
+    if (!tag) return ''
+    const local = getProfile(profile.gamertag)?.skin
+    if (local) return local
+    const remote = (remoteConfig.profiles || []).find(
+      (entry) => entry.gamertag.trim().toLowerCase() === tag,
+    )
+    return remote?.skin || ''
+  }, [profile.gamertag, remoteConfig, avatarRefreshKey])
 
   useEffect(() => {
     if (!profile.gamertag) return
@@ -583,23 +1134,31 @@ export default function Page() {
       clearDiscordActivity()
       return
     }
-    if (playing) {
-      // Solo se anuncia "jugando" cuando el usuario se ha unido de verdad a una instancia.
-      const playingServer = allServers.find((s) => s.name === playing)
-      setDiscordActivity({
-        details: view.richServers ? `Jugando en ${playing}` : 'Jugando en KaferProjects Launcher',
-        state: `Conectado como ${gamertag || 'jugador'}`,
-        smallImageKey: playingServer?.icon || playingServer?.image || undefined,
-        smallImageText: playing,
-      })
-    } else {
-      // Rich Presence del menú: funciona sin tener ninguna instancia predeterminada.
-      setDiscordActivity({
-        details: view.richServers ? 'En el menú de KaferProjects Launcher' : 'Explorando KaferProjects Launcher',
-        state: gamertag ? `Conectado como ${gamertag}` : 'Minecraft Bedrock',
-      })
+    let cancelled = false
+    // Solo se anuncia "jugando" cuando el usuario se ha unido de verdad a una instancia.
+    const playingServer = playing ? allServers.find((s) => s.name === playing) : null
+    void (async () => {
+      const picture = playing ? await presencePicture(playingServer) : 'logo'
+      if (cancelled) return
+      if (playing) {
+        setDiscordActivity({
+          details: view.richServers ? `Jugando en ${playing}` : 'Jugando en KaferProjects Launcher',
+          largeImageKey: picture,
+          largeImageText: view.richServers ? playing : 'KaferProjects Launcher',
+        })
+      } else {
+        // Rich Presence del menú: funciona sin tener ninguna instancia predeterminada.
+        setDiscordActivity({
+          details: view.richServers ? 'En el menú de KaferProjects Launcher' : 'Explorando KaferProjects Launcher',
+          largeImageKey: 'logo',
+          largeImageText: 'KaferProjects Launcher - Launcher de Minecraft Bedrock',
+        })
+      }
+    })()
+    return () => {
+      cancelled = true
     }
-  }, [screen, view.discordPresence, view.richServers, playing, gamertag])
+  }, [screen, view.discordPresence, view.richServers, playing, allServers])
 
   useEffect(() => {
     if (!settings.saveHistory) {
@@ -625,10 +1184,17 @@ export default function Page() {
       throw new Error(unlocked.error || 'No se pudieron descifrar las instancias de esta cuenta.')
     }
     const normalized = { ...next, isAdmin: isAdminGamertag(next.gamertag) }
+    vaultKeyRef.current = vaultKey
+    vaultOwnerRef.current = normalized.gamertag
+    vaultMergedRef.current = false
+    vaultHasRemoteRef.current = false
+    vaultLocalSigRef.current = ''
     setProfile(normalized)
     setCustomServers(loadCustomServers())
     setQuick(loadJoinedServerIds().map((id) => ({ id, pinned: true })))
-    ensureJoinedAt()
+    ensureJoinedAt(normalized.gamertag)
+    // Al entrar, se comparten las públicas y se recupera el baúl privado.
+    void syncAfterLogin()
     await persistSession(normalized.gamertag, vaultKey, remember)
     try {
       window.localStorage.removeItem(profileKey)
@@ -639,6 +1205,14 @@ export default function Page() {
   async function handleLogout() {
     await clearStoredSession()
     await lockServerVault()
+    vaultKeyRef.current = null
+    vaultOwnerRef.current = ''
+    vaultSigRef.current = ''
+    vaultMergedRef.current = false
+    vaultHasRemoteRef.current = false
+    vaultLocalSigRef.current = ''
+    if (vaultTimerRef.current) window.clearTimeout(vaultTimerRef.current)
+    vaultTimerRef.current = null
     setProfile({ gamertag: '', email: '', isAdmin: false })
     setCustomServers([])
     setQuick([])
@@ -664,7 +1238,6 @@ export default function Page() {
 
   function selectServer(id: string) {
     setSelectedId(id)
-    setDownloaded(false)
   }
 
   function togglePin(id: string) {
@@ -706,7 +1279,26 @@ export default function Page() {
   function deleteServer(id: string) {
     const target = mergedServers.find((entry) => entry.id === id)
     if (!target) return
-    if (!window.confirm(`¿Eliminar la instancia "${target.name}"? Esta acción no se puede deshacer.`)) return
+    const removingFromList = !isAdmin && sharedIds.has(id)
+    const question = removingFromList
+      ? `¿Quitar "${target.name}" de tu lista? Podrás volver a añadirla con su código.`
+      : `¿Eliminar la instancia "${target.name}"? Esta acción no se puede deshacer.`
+    if (!window.confirm(question)) return
+    if (removingFromList) {
+      const nextUnlocked = unlockedIds.filter((entry) => entry !== id)
+      setUnlockedIds(nextUnlocked)
+      saveUnlockedInstanceIds(nextUnlocked)
+      if (selectedId === id) setSelectedId(null)
+      setQuick((current) => current.filter((item) => item.id !== id))
+      setCtxMenu(null)
+      showToast('Instancia quitada de tu lista.', 'info')
+      return
+    }
+    if (sharedIds.has(id) && !isCloudWritable()) {
+      showToast('Solo un administrador puede eliminar instancias compartidas. Puedes ocultarla desde el creador.')
+      setCtxMenu(null)
+      return
+    }
     for (const pack of serverAddons(target)) {
       if (pack.fileId) void deleteAddonBlob(pack.fileId)
     }
@@ -722,6 +1314,10 @@ export default function Page() {
       void removeSharedInstance(target)
         .then((config) => setRemoteConfig(config))
         .catch(() => showToast('No se pudo sincronizar el borrado con la nube.'))
+    } else if (target.private) {
+      // Tombstone cifrado: evita que la privada reaparezca desde otro equipo.
+      const tombstone: CustomServer = { ...target, deletedAt: new Date().toISOString() }
+      commitServers([...next, tombstone], new Set([id]))
     } else {
       commitServers(next, new Set())
     }
@@ -734,28 +1330,55 @@ export default function Page() {
   async function joinServer(id: string, options: { fresh?: boolean } = {}) {
     const target = allServers.find((item) => item.id === id)
     if (!target) return
+    trackJoin('intento', { instancia: target.name })
     if (target.available === false) {
+      trackJoin('bloqueado: instancia no disponible', { instancia: target.name })
       showToast('Esta instancia está marcada como no disponible.')
       return
     }
-    if (serverAddons(target).length > 0 && !isAddonInstalled(target.id, addonVersion(target))) {
+    // PC: los packs se bajan con el botón DESCARGAR antes de entrar.
+    if (!androidUI && serverAddons(target).length > 0 && !isAddonInstalled(target.id, addonVersion(target))) {
       showToast('Primero descarga los packs de la instancia con el botón DESCARGAR.', 'info')
       return
     }
     if (joining) return
 
-    // Si la instancia está apagada no lanzamos el juego.
-    let online = options.fresh ? undefined : pings[id]?.online
-    if (online === undefined) {
-      const fresh = await window.ekoLauncher?.pingServer?.({ ip: target.ip || '', port: target.port || 19132 })
-      online = Boolean(fresh?.online)
-    }
-    if (!online) {
+    // Aviso inmediato: si el último sondeo ya confirmó que está apagado, se
+    // muestra al instante sin esperar otra consulta de red.
+    const cached = pings[id]
+    if (cached && cached.online === false && cached.definitive) {
+      trackJoin('bloqueado: instancia offline', { instancia: target.name })
       showToast('Esta instancia se encuentra offline.')
       return
     }
 
+    // Si el caché decía que estaba encendido, se confirma al pulsar: solo se
+    // bloquea si el servidor contesta que está apagado (`definitive`). Un
+    // sondeo perdido no bloquea, porque puede estar arriba.
+    const freshPing = await window.ekoLauncher?.pingServer?.({
+      ip: target.ip || '',
+      port: target.port || 19132,
+    })
+    if (freshPing && freshPing.online === false && freshPing.definitive) {
+      trackJoin('bloqueado: instancia offline', { instancia: target.name })
+      showToast('Esta instancia se encuentra offline.')
+      return
+    }
+
+    // Android: si el usuario prefiere entrar a mano, solo se copia la IP en vez de abrir el juego.
+    if (isAndroidPlatform() && settings.androidOpenGameOnJoin === false) {
+      const address = `${target.ip || ''}:${target.port || 19132}`
+      try {
+        await navigator.clipboard.writeText(address)
+        showToast(`IP copiada: ${address}`, 'info')
+      } catch {
+        showToast(`IP de la instancia: ${address}`, 'info')
+      }
+      return
+    }
+
     setJoining(true)
+    trackJoin('lanzando juego', { instancia: target.name, host: target.ip, port: target.port })
     try {
       const result = await window.ekoLauncher?.joinGame?.({ ip: target.ip || '', port: target.port || 19132 })
       if (!result?.ok) {
@@ -772,63 +1395,67 @@ export default function Page() {
         return [{ id, pinned: true }, ...keptPinned].slice(0, 3)
       })
       if (result.started) {
-        showToast('Minecraft se está abriendo y entrará a la instancia.', 'info')
+        showToast('Minecraft está abierto: acepta el aviso del juego para unirte a la instancia.', 'info')
       }
       if (result.redirected && result.host && result.port) {
         showToast(`Conectando a ${result.host}:${result.port}`, 'info')
       }
       setPlaying(target.name)
       setShowServers(false)
-      setDownloaded(false)
       if (settings.minimizeOnPlay) window.ekoLauncher?.minimizeWindow?.()
     } finally {
       setJoining(false)
     }
   }
 
-  async function installServerAddon() {
-    const target = server
-    if (!target || addonBusy) return
+  /**
+   * PC: baja el pack de la instancia y lo deja en la caché de Minecraft sin
+   * pedir archivos al usuario. Con "quiet" no muestra ningún aviso.
+   */
+  async function installServerAddon(
+    targetArg: LauncherServer | null = server,
+    options: { quiet?: boolean } = {},
+  ): Promise<boolean> {
+    const target = targetArg
+    const quiet = options.quiet === true
+    const say = (message: string, kind?: 'error' | 'info') => {
+      if (!quiet) showToast(message, kind)
+    }
+    if (!target || addonBusy) return false
     const packs = serverAddons(target)
-    if (packs.length === 0) return
+    if (packs.length === 0) return true
     setAddonBusy(true)
     try {
       const version = addonVersion(target)
       const bridge = window.ekoLauncher
       let installed = 0
       let failed = false
-      let restored = false
 
       for (const addon of packs) {
         let result: { ok: boolean; opened?: boolean; path?: string; restored?: boolean; error?: string } | undefined
 
-        if (addon.fileId) {
-          if (!bridge?.installAddonFile) {
-            showToast('Este dispositivo no puede instalar packs automáticamente.')
-            return
-          }
-          const blob = await loadAddonBlob(addon.fileId)
-          if (!blob) {
-            showToast(`El pack "${addon.fileName || addon.name || 'pack'}" ya no está guardado. Edita la instancia y vuelve a seleccionarlo.`)
-            return
-          }
-          const data = await blob.arrayBuffer()
+        // Copia local (el equipo donde se añadió) o copia en la nube de la
+        // instancia; en ambos casos la app instala sin pedir archivos.
+        const localBlob = addon.fileId ? await loadAddonBlob(addon.fileId).catch(() => null) : null
+        const local = localBlob && localBlob.size > 0 ? localBlob : null
+
+        if (local) {
+          if (!bridge?.installAddonFile) return false
+          const data = await local.arrayBuffer()
           result = await bridge.installAddonFile({
             name: addon.name || target.name,
             fileName: addon.fileName || 'pack.mcaddon',
             data,
           })
         } else if (addon.url) {
-          if (!bridge?.installAddon) {
-            showToast('Este dispositivo no puede instalar packs automáticamente.')
-            return
-          }
+          if (!bridge?.installAddon) return false
           result = await bridge.installAddon({
             url: addon.url,
             name: addon.name || target.name,
             sha256: addon.sha256,
           })
         } else {
+          // Pack sin copia en la nube: se omite, no se le pide nada al usuario.
           continue
         }
 
@@ -836,49 +1463,42 @@ export default function Page() {
           failed = true
           const code = String(result?.error || '')
           if (code === 'not-installed') {
-            showToast('No encontré Minecraft Bedrock instalado en este dispositivo.')
+            say('No encontré Minecraft Bedrock instalado en este equipo.')
           } else if (code === 'hash-mismatch') {
-            showToast('El pack descargado no coincide con la firma esperada.')
+            say('El pack descargado no coincide con la firma esperada.')
           } else if (code === 'invalid-pack') {
-            showToast('El pack no tiene un manifest de Minecraft válido.')
+            say('El pack no tiene un manifest de Minecraft válido.')
           } else if (code === 'bad-url') {
-            showToast('El enlace del pack no es válido.')
+            say('El enlace del pack no es válido.')
           } else if (code.startsWith('http-')) {
-            showToast(`La instancia del pack respondió ${code.replace('http-', 'HTTP ')}.`)
+            say(`La instancia del pack respondió ${code.replace('http-', 'HTTP ')}.`)
           } else {
-            showToast(code || 'No se pudo instalar el pack de la instancia.')
+            say(code || 'No se pudo instalar el pack de la instancia.')
           }
           break
         }
         if (result.opened === false) {
-          showToast(
-            `Pack descargado, pero Minecraft no lo abrió. Ábrelo manualmente desde ${result.path || 'la carpeta de descargas'}.`,
-            'info',
-          )
           failed = true
           break
         }
         installed += 1
-        if (result.restored) restored = true
       }
 
-      if (failed || installed === 0) return
+      if (failed || installed === 0) return false
       markAddonInstalled(target.id, version)
       setAddonTick((value) => value + 1)
-      showToast(
-        restored
-          ? 'Carpeta de Minecraft restaurada y pack instalado. Ya puedes entrar con JUGAR.'
-          : installed > 1
+      if (!quiet) {
+        showToast(
+          installed > 1
             ? `${installed} packs instalados. Ya puedes entrar con JUGAR.`
             : 'Pack instalado. Ya puedes entrar con JUGAR.',
-        'info',
-      )
-      if (settings.notifyDownloads) notifyDownloadFinished(target.name)
-      return
+          'info',
+        )
+      }
+      return true
     } catch (installError) {
-      showToast(
-        installError instanceof Error ? installError.message : 'No se pudo instalar el pack de la instancia.',
-      )
+      say(installError instanceof Error ? installError.message : 'No se pudo instalar el pack de la instancia.')
+      return false
     } finally {
       setAddonBusy(false)
     }
@@ -890,18 +1510,22 @@ export default function Page() {
       updatedAt: new Date().toISOString(),
       createdBy: profile.gamertag || 'Sin sesión',
     }
-    seenInstancesRef.current?.add(entry.id)
-    // La instancia privada siempre se guarda solo en el baúl local.
-    if (!entry.private && isRemoteSyncEnabled()) {
+    // Solo un administrador puede publicar en la nube; el resto se guarda en
+    // el baúl local de este equipo.
+    if (isAdmin && isCloudWritable()) {
       // Instancia compartida: vive en la nube y llega a todos en segundos.
       setRemoteConfig((current) => ({
         ...current,
         instances: mergeInstanceLists([entry], current.instances || []),
       }))
-      void publishShared([entry])
+      void publishInstances([entry])
         .then((config) => setRemoteConfig(config))
-        .catch(() => {
-          showToast('Sin conexión con la nube: la instancia se guardó solo en este equipo.', 'info')
+        .catch((error: unknown) => {
+          if (isTransientPublishError(error)) {
+            showToast('Sin conexión con la nube: la instancia se guardó solo en este equipo.', 'info')
+          } else {
+            abandonPendingInstances(error)
+          }
           const next = [...customServers, entry]
           setCustomServers(next)
           saveCustomServers(next)
@@ -914,11 +1538,17 @@ export default function Page() {
     const next = [...customServers, entry]
     setCustomServers(next)
     const stored = saveCustomServers(next)
+    if (entry.private) schedulePrivateVaultSync()
     selectServer(input.id)
     setShowServers(true)
     setEditingServer(null)
     if (!stored) {
       window.alert('La instancia se añadió, pero no se pudo guardar en el dispositivo (espacio insuficiente).')
+    } else if (!entry.private && isRemoteSyncEnabled()) {
+      showToast(
+        'La instancia quedó guardada solo en este equipo: para que la reciban los demás, un administrador debe publicarla en la nube.',
+        'info',
+      )
     }
   }
 
@@ -965,6 +1595,50 @@ export default function Page() {
     setButtonDraft(null)
   }
 
+  /** Añade a la lista una instancia existente usando su código privado. */
+  async function addInstanceByCode(rawCode: string): Promise<{ ok: boolean; message: string }> {
+    const code = normalizeInstanceCode(rawCode)
+    if (!isValidInstanceCode(code)) {
+      return { ok: false, message: 'El código debe tener el formato ABCD-1234.' }
+    }
+    const lookup = (config: AdminConfig) =>
+      findInstanceByCode(
+        normalizeServers(config.instances).filter((entry) => !entry.deletedAt),
+        code,
+      )
+    let found = lookup(remoteConfig)
+    if (!found) {
+      const fresh = await fetchFreshConfig().catch(() => null)
+      if (fresh) {
+        setRemoteConfig(fresh)
+        saveCachedConfig(fresh)
+        found = lookup(fresh)
+      }
+    }
+    if (!found) {
+      return { ok: false, message: 'No existe ninguna instancia con ese código. Revísalo.' }
+    }
+    if (unlockedIds.includes(found.id)) {
+      return { ok: false, message: 'Ya tienes esa instancia en tu lista.' }
+    }
+    const next = [...unlockedIds, found.id]
+    setUnlockedIds(next)
+    saveUnlockedInstanceIds(next)
+    selectServer(found.id)
+    setShowCodeModal(false)
+    setShowServers(true)
+    showToast(`Instancia añadida: ${found.name}`, 'info')
+    return { ok: true, message: '' }
+  }
+
+  /** Solo administradores: crear una instancia nueva con su código. */
+  function openNewInstance() {
+    if (!isAdmin) return
+    setEditingServer(null)
+    setShowServers(false)
+    setShowAddServer(true)
+  }
+
   function openAccount() {
     setSettingsTab('account')
     setShowSettings(true)
@@ -977,7 +1651,7 @@ export default function Page() {
 
   if (ban) return <LoadingScreen duration={bootDuration} />
   if (screen === 'loading') return <LoadingScreen duration={bootDuration} onFilled={handleLogoFilled} />
-  if (screen === 'access') return <AccessScreen onAuthenticated={handleAuthenticated} showPasswordByDefault={view.showPassword} />
+  if (screen === 'access') return <AccessScreen onAuthenticated={handleAuthenticated} />
 
   return (
     <main
@@ -985,18 +1659,23 @@ export default function Page() {
       data-theme={view.theme}
       data-animations={view.animations && !view.reducedAnimations && !view.liteMode ? 'on' : 'off'}
     >
-      {view.backgroundImage ? (
-        <img className="launcher-video" src={view.backgroundImage} alt="" aria-hidden="true" />
-      ) : (
-        <>
-          <img className="launcher-video launcher-menu-bg" src={defaultBackground} alt="" aria-hidden="true" />
-          <span className="launcher-menu-aura" aria-hidden="true" />
-        </>
+      {view.backgroundImage && (
+        <div
+          className="launcher-video"
+          style={{ backgroundImage: `url(${view.backgroundImage})` }}
+          aria-hidden="true"
+        />
       )}
       {server?.background && (
         <div className="server-bg" style={{ backgroundImage: `url(${server.background})` }} aria-hidden="true" />
       )}
-      <div className="launcher-overlay" style={view.transparency ? { opacity: 1 - view.transparency / 100 } : undefined} />
+      <div className="launcher-overlay" style={{ opacity: view.transparency / 100 }} />
+
+      {!server && !playEditMode && (
+        <div className="launcher-empty" aria-hidden="true">
+          <span>Selecciona una instancia</span>
+        </div>
+      )}
 
       {!playEditMode && (
       <aside className="launcher-rail" aria-label="Navegación principal">
@@ -1010,9 +1689,9 @@ export default function Page() {
             gamertag={gamertag}
             xuid={profile.xuid}
             localSkin={localSkin}
-            skinTextureUrl={profile.skinTextureUrl}
+            skinTextureUrl={cloudSkin || profile.skinTextureUrl}
             refreshKey={avatarRefreshKey}
-            size={49}
+            size={44}
             alt={`Cara de la skin de ${gamertag || 'jugador'}`}
           />
         </button>
@@ -1033,15 +1712,20 @@ export default function Page() {
           </div>
         )}
 
-        <button className="rail-icon rail-servers-button" aria-label="Instancias" onClick={() => setShowServers(true)} title="Instancias">
+        <button className="rail-icon rail-servers-button rail-icon-instances" aria-label="Instancias" onClick={() => setShowServers(true)} title="Instancias">
           <ServerDots />
         </button>
-        <button className="rail-icon" aria-label="Añadir instancia" onClick={() => setShowAddServer(true)} title="Añadir instancia">
+        <button
+          className="rail-icon rail-icon-add"
+          aria-label="Añadir instancia por código"
+          onClick={() => setShowCodeModal(true)}
+          title="Añadir instancia por código"
+        >
           <Plus />
         </button>
         <div className="rail-spacer" />
         <button
-          className="rail-icon"
+          className="rail-icon rail-icon-settings"
           aria-label="Configuración"
           onClick={() => {
             setSettingsTab('general')
@@ -1070,31 +1754,7 @@ export default function Page() {
           )}
         </header>
 
-        <div className={`launcher-side ${server ? '' : 'no-server'}`}>
-          {server && (
-            <div className="server-status">
-              <div className="server-badge">
-                {server.icon || server.image ? <img src={server.icon || server.image} alt="" /> : <Gamepad2 />}
-              </div>
-              <div>
-                <strong>{server.name}</strong>
-                <span className={pings[server.id]?.online ? 'online' : ''}>
-                  {pings[server.id]?.online ? 'Online' : 'Sin conexión'}
-                </span>
-                {serverPackList.length > 0 && (
-                  <small className={`addon-status ${addonReady ? 'ready' : ''}`}>
-                    {addonReady
-                      ? `${serverPackList.length} pack${serverPackList.length > 1 ? 's' : ''} instalado${serverPackList.length > 1 ? 's' : ''}`
-                      : 'Pulsa DESCARGAR para instalar los packs'}
-                  </small>
-                )}
-              </div>
-              <b title={pings[server.id]?.online ? (pings[server.id].playersUnknown ? 'Online · el host no informa jugadores' : `${pings[server.id].players || 0} de ${pings[server.id].maxPlayers || 0} jugadores online`) : 'Sin conexión'}>
-                {pings[server.id]?.online ? (pings[server.id].playersUnknown ? '—' : (<>{pings[server.id].players || 0}{pings[server.id].maxPlayers ? <em className="status-max">/{pings[server.id].maxPlayers}</em> : null}</>)) : '—'}
-              </b>
-            </div>
-          )}
-        </div>
+
 
         <div className="launcher-footer">
           {server ? (
@@ -1191,9 +1851,7 @@ export default function Page() {
               )}
             </PlayButtonFace>
           </button>
-          ) : (
-            <p className="play-placeholder">Descarga una instancia para poder jugar</p>
-          )}
+          ) : null}
 
           {!playEditMode && (
           <div className="launcher-socials">
@@ -1231,24 +1889,13 @@ export default function Page() {
       </section>
 
       {showServers && (
-        <div className="server-modal-backdrop" onClick={() => setShowServers(false)}>
+        <div className="server-modal-backdrop" data-sfx="close" onClick={() => setShowServers(false)}>
           <section className="server-modal" onClick={(event) => event.stopPropagation()} aria-label="Instancias disponibles">
             <button className="modal-close" onClick={() => setShowServers(false)} aria-label="Cerrar selección">
               <X />
             </button>
             <div className="modal-kicker">KaferProjects Launcher / Instancias</div>
             <h1 className="server-grid-title">Instancias disponibles:</h1>
-
-            {aternosNeedsLogin && (
-              <button
-                type="button"
-                className="aternos-connect"
-                onClick={connectAternos}
-                title="Para ver los jugadores de Aternos, conecta tu cuenta una vez (se guarda en el launcher)"
-              >
-                Conecta tu cuenta de Aternos para ver los jugadores
-              </button>
-            )}
 
             <div className="server-grid">
               {allServers.length === 0 ? (
@@ -1283,14 +1930,8 @@ export default function Page() {
                       )}
                       <span
                         className={`server-tile-dot ${online ? 'ok' : 'off'}`}
-                        title={online ? (live?.playersUnknown ? 'Online (el host no informa jugadores)' : `Online · ${live?.players || 0} jugadores`) : 'Offline o no responde'}
+                        title={online ? 'Online' : 'Offline o no responde'}
                       />
-                      {online && !live?.playersUnknown && (
-                        <span className="server-tile-players" title={`${live?.players || 0} de ${live?.maxPlayers || 0} jugadores`}>
-                          {live?.players || 0}
-                          {live?.maxPlayers ? <em>/{live.maxPlayers}</em> : null}
-                        </span>
-                      )}
                     </div>
                   </div>
                   )
@@ -1300,8 +1941,16 @@ export default function Page() {
 
             <div className="modal-footer">
               <span>
-                <Users /> Clic derecho en una instancia para fijarla, moverla, editarla o eliminarla
+                <Users />{' '}
+                {isAdmin
+                  ? 'Clic derecho en una instancia para fijarla, moverla, editarla o eliminarla'
+                  : 'Las instancias se añaden con su código privado'}
               </span>
+              {isAdmin && (
+                <button className="btn-primary library-add" onClick={openNewInstance}>
+                  <Plus /> Añadir instancia
+                </button>
+              )}
             </div>
           </section>
         </div>
@@ -1313,41 +1962,37 @@ export default function Page() {
           y={ctxMenu.y}
           onClose={() => setCtxMenu(null)}
           items={[
-            {
-              label: ctxMenu.server.pinned ? 'Quitar de fijadas' : 'Fijar instancia',
-              icon: ctxMenu.server.pinned ? contextMenuIcons.unpin : contextMenuIcons.pin,
-              onClick: () => togglePin(ctxMenu.server.id),
-            },
-            {
-              label: 'Editar instancia',
-              icon: contextMenuIcons.edit,
-              onClick: () => {
-                setEditingServer(mergedServers.find((entry) => entry.id === ctxMenu.server.id) || null)
-                setShowServers(false)
-                setShowAddServer(true)
-              },
-            },
             ...(isAdmin
               ? [
+                  {
+                    label: ctxMenu.server.pinned ? 'Quitar de fijadas' : 'Fijar instancia',
+                    icon: ctxMenu.server.pinned ? contextMenuIcons.unpin : contextMenuIcons.pin,
+                    onClick: () => togglePin(ctxMenu.server.id),
+                  },
+                  {
+                    label: 'Editar instancia',
+                    icon: contextMenuIcons.edit,
+                    onClick: () => {
+                      setEditingServer(mergedServers.find((entry) => entry.id === ctxMenu.server.id) || null)
+                      setShowServers(false)
+                      setShowAddServer(true)
+                    },
+                  },
                   {
                     label: 'Personalizar botón JUGAR',
                     icon: <Wand2 size={14} />,
                     onClick: () => openButtonEditor(ctxMenu.server.id),
                   },
-                ]
-              : []),
-            {
-              label: 'Subir',
-              icon: <ArrowUp size={14} />,
-              onClick: () => moveServer(ctxMenu.server.id, -1),
-            },
-            {
-              label: 'Bajar',
-              icon: <ArrowDown size={14} />,
-              onClick: () => moveServer(ctxMenu.server.id, 1),
-            },
-            ...(isAdmin
-              ? [
+                  {
+                    label: 'Subir',
+                    icon: <ArrowUp size={14} />,
+                    onClick: () => moveServer(ctxMenu.server.id, -1),
+                  },
+                  {
+                    label: 'Bajar',
+                    icon: <ArrowDown size={14} />,
+                    onClick: () => moveServer(ctxMenu.server.id, 1),
+                  },
                   {
                     label:
                       ctxMenu.server.available === false
@@ -1359,7 +2004,7 @@ export default function Page() {
                 ]
               : []),
             {
-              label: 'Eliminar instancia',
+              label: isAdmin ? 'Eliminar instancia' : 'Quitar de mi lista',
               icon: contextMenuIcons.delete,
               danger: true,
               divider: true,
@@ -1373,14 +2018,18 @@ export default function Page() {
         <ServerAddModal
           securityConfirmations={settings.securityConfirmations}
           isAdmin={isAdmin}
-          gamertag={gamertag}
           initial={editingServer}
           onClose={() => { setShowAddServer(false); setEditingServer(null) }}
+          existingCodes={knownCodes}
           onAdd={addCustomServer}
           onUpdate={updateCustomServer}
           onPreviewButton={handlePreviewButton}
           previewControlRef={buttonPreviewControl}
         />
+      )}
+
+      {showCodeModal && (
+        <InstanceCodeModal onClose={() => setShowCodeModal(false)} onSubmit={addInstanceByCode} />
       )}
 
       {showSettings && (
@@ -1393,7 +2042,7 @@ export default function Page() {
           profile={{ gamertag: profile.gamertag, email: profile.email, xuid: profile.xuid }}
           onLogout={handleLogout}
           localSkin={localSkin}
-          skinTextureUrl={profile.skinTextureUrl}
+          skinTextureUrl={cloudSkin || profile.skinTextureUrl}
           onOpenProfile={openProfile}
         />
       )}
@@ -1429,12 +2078,10 @@ export default function Page() {
           friends={loadFriends()}
           xuid={profile.xuid}
           localSkin={localSkin}
-          skinTextureUrl={profile.skinTextureUrl}
+          skinTextureUrl={cloudSkin || profile.skinTextureUrl}
           onClose={() => setProfileGamertag(null)}
         />
       )}
-
-      <ToastHost />
 
       {toast && (
         <div key={toast.id} className={`eko-toast ${toast.kind}`} role="status" aria-live="polite">
