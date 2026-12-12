@@ -64,5 +64,5 @@ Write-Host ""
 Write-Host "Siguiente paso (firma gratis con SignPath):" -ForegroundColor Cyan
 Write-Host "  1. Cuenta gratis en https://signpath.io (organización + proyecto 'kaferprojects-launcher')"
 Write-Host "  2. Copia tu Organization ID en GitHub → Settings → Secrets → Actions"
-Write-Host "  3. Añade también KAFER_CONFIG_TOKEN / KAFER_CONFIG_GIST_ID / KAFER_CONFIG_URL"
-Write-Host "  4. Crea un tag:  git tag v1.0.2 ; git push origin v1.0.2"
+Write-Host "  3. Añade también KAFER_CONFIG_GIST_ID / KAFER_CONFIG_URL (públicos). El token de Gist NO va en el build: se pega en el Panel de administración."
+Write-Host "  4. Crea un tag:  git tag v1.0.3 ; git push origin v1.0.3"
