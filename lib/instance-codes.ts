@@ -1,7 +1,56 @@
 import { type InstanceCode, loadCachedConfig, saveCachedConfig } from './admin-config'
-import { applyRemoteChange, isRemoteSyncEnabled } from './remote-config'
+import { applyRemoteChange, isRemoteWriteEnabled } from './remote-config'
+import { isRelayEnabled, relayPost } from './relay'
 
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+/** Formato de los códigos de instancia: 4 caracteres, guion y 4 caracteres. */
+export const INSTANCE_CODE_PATTERN = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/
+
+/** Pasa lo que escribe el usuario a ABCD-1234 (mayúsculas, sin espacios). */
+export function normalizeInstanceCode(value: string): string {
+  const clean = String(value || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 8)
+  if (clean.length <= 4) return clean
+  return `${clean.slice(0, 4)}-${clean.slice(4)}`
+}
+
+export function isValidInstanceCode(value: string): boolean {
+  return INSTANCE_CODE_PATTERN.test(normalizeInstanceCode(value))
+}
+
+/** Busca la instancia (de cualquier lista) que usa ese código. */
+export function findInstanceByCode<T extends { code?: string }>(
+  servers: T[],
+  value: string,
+): T | null {
+  const code = normalizeInstanceCode(value)
+  if (!INSTANCE_CODE_PATTERN.test(code)) return null
+  return servers.find((entry) => String(entry.code || '').toUpperCase() === code) || null
+}
+
+const UNLOCKED_KEY = 'kafer.unlocked.instances.v1'
+
+/** Instancias que este usuario ha desbloqueado con su código. */
+export function loadUnlockedInstanceIds(): string[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = window.localStorage.getItem(UNLOCKED_KEY)
+    const parsed = raw ? (JSON.parse(raw) as unknown) : []
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+export function saveUnlockedInstanceIds(ids: string[]) {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(UNLOCKED_KEY, JSON.stringify(Array.from(new Set(ids))))
+  } catch {}
+}
 
 export type InstanceCodeState = 'active' | 'expired' | 'used'
 
@@ -83,7 +132,9 @@ export function consumeInstanceCode(codeId: string, gamertag: string): boolean {
   if (changed) saveCachedConfig({ ...config, codes })
   // Con nube configurada, el uso también se publica para que los demás
   // launchers vean el contador al día.
-  if (changed && isRemoteSyncEnabled()) {
+  if (changed && isRelayEnabled()) {
+    void relayPost('/v1/codes/use', { codeId, gamertag: tag })
+  } else if (changed && isRemoteWriteEnabled()) {
     void applyRemoteChange((doc) => ({
       ...doc,
       codes: doc.codes.map((entry) => {
