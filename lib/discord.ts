@@ -36,6 +36,7 @@ type EkoLauncherBridge = {
     version?: string
     latencyMs?: number | null
     playersUnknown?: boolean
+    definitive?: boolean
   }>
   discoverServer: (options: { host: string }) => Promise<{
     ip: string
@@ -58,32 +59,63 @@ type EkoLauncherBridge = {
     error?: 'no-server' | 'bad-port' | 'not-installed' | 'launch-failed'
     message?: string
   }>
-  aternosStatus: (options: { host: string }) => Promise<{
-    online: boolean
-    players?: number
-    maxPlayers?: number
-    needsLogin?: boolean
-    notAternos?: boolean
-    notFound?: boolean
-    error?: string
-    pending?: boolean
-  }>
-  aternosLogin: () => Promise<{ ok: boolean; already?: boolean }>
   getLocalSkin: (options: { xuid?: string }) => Promise<string | null>
-  installAddon: (options: { url: string; name?: string; sha256?: string }) => Promise<{
+  getAllLocalSkins?: () => Promise<{ xuid?: string; skin: string }[]>
+  installAddon?: (options: { url: string; name?: string; sha256?: string }) => Promise<{
     ok: boolean
     opened?: boolean
     path?: string
     restored?: boolean
     error?: string
   }>
-  installAddonFile: (options: { name?: string; fileName?: string; data: ArrayBuffer }) => Promise<{
+  installAddonFile?: (options: { name?: string; fileName?: string; data: ArrayBuffer }) => Promise<{
     ok: boolean
     opened?: boolean
     path?: string
     restored?: boolean
     error?: string
   }>
+  /** Estado de la caché de packs de Minecraft (solo Android). */
+  packCacheStatus?: () => Promise<{
+    installed?: boolean
+    access?: boolean
+    root?: string
+    sdk?: number
+    allFiles?: boolean
+    paths?: { path?: string; exists?: boolean; writable?: boolean }[]
+  }>
+  /** Abre la pantalla de "acceso a todos los archivos" (solo Android). */
+  requestPackCacheAccess?: () => Promise<{
+    ok?: boolean
+    granted?: boolean
+    opened?: boolean
+    blocked?: boolean
+    denied?: boolean
+  }>
+  /** Estado de Shizuku, que presta permisos de ADB para escribir en Android/data. */
+  shizukuStatus?: () => Promise<{
+    installed?: boolean
+    running?: boolean
+    granted?: boolean
+    connected?: boolean
+    usable?: boolean
+    uid?: number
+  }>
+  /** Pide permiso a Shizuku y arranca su servicio de escritura. */
+  requestShizukuAccess?: () => Promise<{
+    ok?: boolean
+    granted?: boolean
+    usable?: boolean
+    reason?: string
+  }>
+  /** Deja el pack en un archivo y lo abre con Minecraft (Android 11). */
+  importAddonToMinecraft?: (options: {
+    url?: string
+    name?: string
+    fileName?: string
+    sha256?: string
+    data?: ArrayBuffer
+  }) => Promise<{ ok?: boolean; opened?: boolean; path?: string; error?: string }>
   revealAddon?: (filePath: string) => Promise<boolean>
   openExternal: (url: string) => Promise<boolean>
   minimizeWindow: () => void
