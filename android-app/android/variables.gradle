@@ -1,7 +1,11 @@
 ext {
-    minSdkVersion = 23
+    // 24 (Android 7.0) es el mínimo de Minecraft Bedrock.
+    minSdkVersion = 24
     compileSdkVersion = 35
-    targetSdkVersion = 35
+    // 29 + requestLegacyExternalStorage: es la única forma (sin root/Shizuku) de
+    // que la app lea la skin de Minecraft en Android/data/com.mojang.minecraftpe.
+    // Desde targetSdk 30 Android 11+ bloquea la carpeta de otras apps.
+    targetSdkVersion = 29
     androidxActivityVersion = '1.9.2'
     androidxAppCompatVersion = '1.7.0'
     androidxCoordinatorLayoutVersion = '1.2.0'
