@@ -1,5 +1,9 @@
 ﻿'use client'
 
+import type { CloudProfile } from './admin-config'
+import { applyRemoteChange } from './remote-config'
+import { isRelayEnabled, relayPost } from './relay'
+
 export type ProfileBannerPreset = {
   id: string
   label: string
@@ -46,10 +50,16 @@ export type UserProfile = {
   profileTheme?: string
   nameEffect?: string
   nameColors?: string[]
+  /** Textura de skin (data URL PNG) leída de Minecraft en el PC de la cuenta. */
+  skin?: string
+  /** XUID de Xbox: enlaza la cuenta con su skin local del PC. */
+  xuid?: string
+  /** Última edición (ISO). Se usa para resolver conflictos con la nube. */
+  updatedAt?: string
 }
 
 const STORAGE_KEY = 'eko.profiles.v1'
-const joinedKey = 'eko.joinedAt'
+const joinedKeyPrefix = 'eko.joinedAt'
 
 function normalizeGamertag(value: string): string {
   return value.trim().toLowerCase()
@@ -84,9 +94,11 @@ export function getProfile(gamertag: string): UserProfile | null {
 
 export function saveProfile(profile: UserProfile) {
   if (!profile.gamertag.trim()) return
+  const next: UserProfile = { ...profile, updatedAt: new Date().toISOString() }
   const profiles = loadProfiles()
-  profiles[normalizeGamertag(profile.gamertag)] = profile
+  profiles[normalizeGamertag(next.gamertag)] = next
   saveProfiles(profiles)
+  void pushProfileToCloud(next)
 }
 
 export function removeProfile(gamertag: string) {
@@ -101,30 +113,127 @@ export function profileBannerStyle(profile: UserProfile | null): string {
   return (preset || PROFILE_BANNERS[0]).gradient
 }
 
-export function loadJoinedAt(): string {
+export function loadJoinedAt(gamertag?: string): string {
   if (typeof window === 'undefined') return ''
   try {
-    return window.localStorage.getItem(joinedKey) || ''
+    const perAccount = gamertag ? window.localStorage.getItem(joinedKeyFor(gamertag)) : ''
+    if (perAccount) return perAccount
+    // Compatibilidad: versiones anteriores guardaban una sola fecha global.
+    return window.localStorage.getItem(joinedKeyPrefix) || ''
   } catch {
     return ''
   }
 }
 
-export function ensureJoinedAt(): string {
-  const existing = loadJoinedAt()
-  if (existing) return existing
+export function ensureJoinedAt(gamertag?: string): string {
+  const existing = loadJoinedAt(gamertag)
+  if (existing) {
+    // Migra la fecha global antigua a la clave de esta cuenta.
+    if (gamertag) {
+      try {
+        window.localStorage.setItem(joinedKeyFor(gamertag), existing)
+      } catch {}
+    }
+    return existing
+  }
   const now = new Date().toISOString()
   try {
-    window.localStorage.setItem(joinedKey, now)
+    window.localStorage.setItem(gamertag ? joinedKeyFor(gamertag) : joinedKeyPrefix, now)
   } catch {}
   return now
 }
 
+function joinedKeyFor(gamertag: string): string {
+  const tag = normalizeGamertag(gamertag)
+  return tag ? `${joinedKeyPrefix}.${tag}` : joinedKeyPrefix
+}
+
+/** Fecha completa: 15 de noviembre de 2026. */
 export function formatJoined(value?: string): string {
   if (!value) return ''
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ''
-  return date.toLocaleDateString('es-ES', { month: 'long', year: 'numeric' })
+  return date.toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' })
+}
+
+function toCloudProfile(profile: UserProfile): CloudProfile {
+  return {
+    gamertag: profile.gamertag,
+    ...(profile.bio ? { bio: profile.bio } : {}),
+    ...(profile.joinedAt ? { joinedAt: profile.joinedAt } : {}),
+    ...(profile.bannerPreset ? { bannerPreset: profile.bannerPreset } : {}),
+    ...(profile.title ? { title: profile.title } : {}),
+    ...(profile.nameColor ? { nameColor: profile.nameColor } : {}),
+    ...(profile.nameFont ? { nameFont: profile.nameFont } : {}),
+    ...(profile.profileTheme ? { profileTheme: profile.profileTheme } : {}),
+    ...(profile.nameEffect ? { nameEffect: profile.nameEffect } : {}),
+    ...(profile.nameColors?.length ? { nameColors: profile.nameColors } : {}),
+    ...(profile.friendGamertags?.length ? { friendGamertags: profile.friendGamertags } : {}),
+    ...(profile.skin ? { skin: profile.skin } : {}),
+    ...(profile.xuid ? { xuid: profile.xuid } : {}),
+    updatedAt: profile.updatedAt || new Date().toISOString(),
+  }
+}
+
+/** Publica el perfil en la nube (sin la imagen del banner, que se queda local). */
+async function pushProfileToCloud(profile: UserProfile): Promise<void> {
+  const cloud = toCloudProfile(profile)
+  // Con relay, cualquier usuario publica su perfil sin token en el cliente.
+  if (isRelayEnabled()) {
+    const result = await relayPost('/v1/profiles', { profiles: [cloud] })
+    if (result.ok) return
+  }
+  try {
+    await applyRemoteChange((doc) => ({
+      ...doc,
+      profiles: [
+        ...(doc.profiles || []).filter(
+          (entry) => entry.gamertag.trim().toLowerCase() !== cloud.gamertag.trim().toLowerCase(),
+        ),
+        cloud,
+      ],
+    }))
+  } catch {
+    // Sin conexión: se reintenta la próxima vez que se guarde el perfil.
+  }
+}
+
+/**
+ * Fusiona los perfiles de la nube con los locales. Gana el más reciente según
+ * `updatedAt`, y la imagen del banner siempre se conserva del equipo local.
+ */
+export function mergeCloudProfiles(remote?: CloudProfile[]): boolean {
+  if (!Array.isArray(remote) || remote.length === 0) return false
+  const local = loadProfiles()
+  let changed = false
+  for (const entry of remote) {
+    const key = normalizeGamertag(entry.gamertag)
+    if (!key) continue
+    const current = local[key]
+    const remoteAt = Date.parse(entry.updatedAt || '') || 0
+    const localAt = Date.parse(current?.updatedAt || '') || 0
+    if (current && remoteAt <= localAt) continue
+    local[key] = {
+      gamertag: entry.gamertag,
+      bio: entry.bio || '',
+      joinedAt: entry.joinedAt,
+      bannerPreset: entry.bannerPreset,
+      title: entry.title,
+      nameColor: entry.nameColor,
+      nameFont: entry.nameFont,
+      profileTheme: entry.profileTheme,
+      nameEffect: entry.nameEffect,
+      nameColors: entry.nameColors,
+      friendGamertags: entry.friendGamertags,
+      skin: entry.skin || current?.skin,
+      xuid: entry.xuid || current?.xuid,
+      banner: current?.banner,
+      updatedAt: entry.updatedAt,
+    }
+    changed = true
+  }
+  if (changed) saveProfiles(local)
+  return changed
 }
 
 export function hashBanner(gamertag: string): ProfileBannerPreset {
