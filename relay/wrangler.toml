@@ -1,0 +1,12 @@
+# Configuración del relay en Cloudflare Workers (propio, sin marcas de terceros).
+# Despliegue:  npx wrangler deploy --config relay/wrangler.toml
+# Secreto:     npx wrangler secret put GITHUB_TOKEN --config relay/wrangler.toml
+# KV (imágenes/packs): npx wrangler kv namespace create FILES --config relay/wrangler.toml
+name = "kaferprojects-relay"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "FILES"
+id = "904bb8404bfc4b5c8afd71379f8a0fba"
