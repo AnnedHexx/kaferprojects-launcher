@@ -45,6 +45,26 @@ export async function saveAddonBlob(id: string, blob: Blob): Promise<void> {
   }
 }
 
+/**
+ * Guarda un archivo del selector como blob propio (no un File ligado a un
+ * content:// de Android) y comprueba que se ha escrito de verdad. Devuelve el
+ * tamaño real almacenado, que es el que se muestra en la instancia.
+ */
+export async function saveAddonFile(id: string, file: Blob): Promise<number> {
+  const bytes = await file.arrayBuffer()
+  if (bytes.byteLength === 0) {
+    throw new Error('El pack está vacío o el dispositivo no dejó leerlo.')
+  }
+  const copy = new Blob([bytes], { type: file.type || 'application/octet-stream' })
+  await saveAddonBlob(id, copy)
+  const stored = await loadAddonBlob(id)
+  if (!stored || stored.size !== copy.size) {
+    await deleteAddonBlob(id)
+    throw new Error('El dispositivo no pudo guardar el pack. Libera espacio e inténtalo otra vez.')
+  }
+  return copy.size
+}
+
 export async function loadAddonBlob(id: string): Promise<Blob | null> {
   const db = await openDb()
   try {
