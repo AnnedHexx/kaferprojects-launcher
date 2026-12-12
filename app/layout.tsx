@@ -1,5 +1,7 @@
 ﻿import type { Metadata, Viewport } from 'next'
+import { TelemetryInit } from '@/components/telemetry-init'
 import './globals.css'
+import './flat.css'
 
 export const metadata: Metadata = {
   title: 'KaferProjects Launcher',
@@ -22,6 +24,7 @@ export default function RootLayout({
   return (
     <html lang="es">
       <body className="antialiased">
+        <TelemetryInit />
         {children}
       </body>
     </html>
