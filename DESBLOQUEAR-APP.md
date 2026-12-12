@@ -1,6 +1,6 @@
 # Cómo desbloquear KaferProjects Launcher en Windows
 
-Si al abrir el instalador **KaferProjects-Setup-1.0.2.exe** aparece un aviso de
+Si al abrir el instalador **KaferProjects-Setup-1.0.3.exe** aparece un aviso de
 Windows ("El Control Inteligente de Aplicaciones bloqueó una aplicación" o
 "Windows protegió tu PC"), es normal: el launcher no está firmado con un
 certificado de código y Windows lo marca como "desconocido". **Es seguro
@@ -12,7 +12,7 @@ instalarlo** — sigue estos pasos:
 
 1. **Cierra** el aviso de Windows si lo tienes abierto.
 2. Ve a la carpeta donde está el instalador (normalmente **Descargas**).
-3. **Clic derecho** sobre `KaferProjects-Setup-1.0.2.exe` → **Propiedades**.
+3. **Clic derecho** sobre `KaferProjects-Setup-1.0.3.exe` → **Propiedades**.
 4. En la pestaña **General**, abajo del todo, verás una casilla:
    **"Desbloquear"** (o *"Este archivo proviene de otra computadora…"*).
 5. **Marca la casilla** ✅ y pulsa **Aceptar**.
@@ -25,7 +25,7 @@ instalarlo** — sigue estos pasos:
 
 ## Opción B — "Ejecutar de todas formas" (un solo paso)
 
-1. **Doble clic** en `KaferProjects-Setup-1.0.2.exe`.
+1. **Doble clic** en `KaferProjects-Setup-1.0.3.exe`.
 2. Si aparece **"Windows protegió tu PC"** (pantalla azul con escudo):
    - Pulsa **"Más información"** (texto pequeño, debajo del aviso).
    - Aparecerá el botón **"Ejecutar de todas formas"** → púlsalo.
@@ -57,7 +57,7 @@ el archivo. Si está limpio (lo está), lo añaden a su lista de confianza:
 1. Abre **https://www.microsoft.com/wdsi/filesubmission**
 2. En "What do you want to report?" elige **"Incorrectly detected as malware"**
    (o "Application is blocked").
-3. Adjunta el instalador `KaferProjects-Setup-1.0.2.exe`.
+3. Adjunta el instalador `KaferProjects-Setup-1.0.3.exe`.
 4. Escribe: *"This is a legitimate Minecraft Bedrock launcher, falsely detected
    by Smart App Control. Please review and allow."*
 5. Envía. Microsoft resuelve en 24-72 h y deja pasar el archivo.
