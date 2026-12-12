@@ -110,6 +110,18 @@ function registerSecureIpc() {
     }
   })
 
+  ipcMain.handle('security:get-secret', (_event, payload = {}) => {
+    const name = cleanSecretName(payload.name)
+    if (!name || !safeStorageReady()) return null
+    try {
+      const encrypted = readSecrets()[name]
+      if (!encrypted) return null
+      return safeStorage.decryptString(Buffer.from(String(encrypted), 'base64'))
+    } catch {
+      return null
+    }
+  })
+
   ipcMain.handle('security:has-secret', (_event, payload = {}) => {
     const name = cleanSecretName(payload.name)
     return Boolean(name && readSecrets()[name])
