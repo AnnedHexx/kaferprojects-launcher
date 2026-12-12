@@ -33,7 +33,43 @@ export type AdminConfig = {
   /** Cuentas registradas (gamertag + hash). Permite login multi-dispositivo
    *  y bloquea gamertags duplicados. */
   accounts?: CloudAccount[]
+  /** Perfiles públicos (bio, banner, colores, fecha de registro). */
+  profiles?: CloudProfile[]
+  /** Baúles cifrados de instancias privadas, uno por cuenta. */
+  vaults?: CloudVault[]
   updatedAt?: string
+}
+
+/** Instancias privadas cifradas de una cuenta (AES-GCM con su clave de baúl). */
+export type CloudVault = {
+  owner: string
+  updatedAt: string
+  payload: { v: 1; alg: 'AES-GCM'; iv: string; data: string }
+}
+
+/**
+ * Perfil sincronizado en la nube. No incluye la imagen del banner (pesa
+ * demasiado para el Gist y ralentizaría a todos los clientes): esa se queda
+ * en el equipo donde se subió.
+ */
+export type CloudProfile = {
+  gamertag: string
+  bio?: string
+  joinedAt?: string
+  bannerPreset?: string
+  title?: string
+  nameColor?: string
+  nameFont?: string
+  profileTheme?: string
+  nameEffect?: string
+  nameColors?: string[]
+  friendGamertags?: string[]
+  /** XUID de Xbox de la cuenta: enlaza el perfil con su skin local del PC. */
+  xuid?: string
+  /** Textura de skin (data URL PNG) publicada por el PC de la cuenta, para que
+   *  Android muestre la misma skin aunque allí no esté instalado Minecraft. */
+  skin?: string
+  updatedAt: string
 }
 
 /** Cuenta en la nube: nunca guarda la contraseña, solo su verificador PBKDF2. */
@@ -120,6 +156,76 @@ function normalizeInstanceCode(input: unknown): InstanceCode | null {
   }
 }
 
+function cleanText(value: unknown, max: number): string {
+  return String(value ?? '').trim().slice(0, max)
+}
+
+function cleanList(value: unknown, max: number, itemMax: number): string[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .map((entry) => cleanText(entry, itemMax))
+    .filter(Boolean)
+    .slice(0, max)
+}
+
+function normalizeVaults(input: unknown): CloudVault[] {
+  if (!Array.isArray(input)) return []
+  const seen = new Set<string>()
+  const out: CloudVault[] = []
+  for (const entry of input) {
+    const raw = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>
+    const owner = cleanText(raw.owner, 32)
+    const payload = (raw.payload && typeof raw.payload === 'object' ? raw.payload : {}) as Record<string, unknown>
+    const iv = cleanText(payload.iv, 64)
+    const data = cleanText(payload.data, 4_500_000)
+    if (!owner || !iv || !data) continue
+    const key = owner.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      owner,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+      payload: { v: 1, alg: 'AES-GCM', iv, data },
+    })
+  }
+  return out
+}
+
+function normalizeProfiles(input: unknown): CloudProfile[] {
+  if (!Array.isArray(input)) return []
+  const seen = new Set<string>()
+  const out: CloudProfile[] = []
+  for (const entry of input) {
+    const raw = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>
+    const gamertag = cleanText(raw.gamertag, 32)
+    if (!gamertag) continue
+    const key = gamertag.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      gamertag,
+      ...(raw.bio ? { bio: cleanText(raw.bio, 280) } : {}),
+      ...(raw.joinedAt ? { joinedAt: cleanText(raw.joinedAt, 40) } : {}),
+      ...(raw.bannerPreset ? { bannerPreset: cleanText(raw.bannerPreset, 40) } : {}),
+      ...(raw.title ? { title: cleanText(raw.title, 32) } : {}),
+      ...(raw.nameColor ? { nameColor: cleanText(raw.nameColor, 32) } : {}),
+      ...(raw.nameFont ? { nameFont: cleanText(raw.nameFont, 32) } : {}),
+      ...(raw.profileTheme ? { profileTheme: cleanText(raw.profileTheme, 32) } : {}),
+      ...(raw.nameEffect ? { nameEffect: cleanText(raw.nameEffect, 32) } : {}),
+      ...(Array.isArray(raw.nameColors) ? { nameColors: cleanList(raw.nameColors, 4, 32) } : {}),
+      ...(Array.isArray(raw.friendGamertags) ? { friendGamertags: cleanList(raw.friendGamertags, 200, 32) } : {}),
+      ...(raw.xuid ? { xuid: cleanText(raw.xuid, 24) } : {}),
+      ...(typeof raw.skin === 'string' &&
+      raw.skin.startsWith('data:image/png;base64,') &&
+      raw.skin.length <= 120_000
+        ? { skin: raw.skin }
+        : {}),
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+    })
+  }
+  return out
+}
+
 export function normalizeConfig(input: unknown): AdminConfig {
   const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
   const admins = Array.isArray(raw.admins)
@@ -158,6 +264,8 @@ export function normalizeConfig(input: unknown): AdminConfig {
     codes,
     instances: normalizeServers(raw.instances),
     accounts: normalizeAccounts(raw.accounts),
+    profiles: normalizeProfiles(raw.profiles),
+    vaults: normalizeVaults(raw.vaults),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
   }
 }
