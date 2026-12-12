@@ -48,3 +48,7 @@ shots/
 # Contraseñas de firma Android (CRÍTICO: nunca público)
 android-app/android/keystore.properties
 keystore.properties
+
+# Secretos temporales del relay (nunca público)
+relay/.gh-token*
+relay/.write-check.mjs
