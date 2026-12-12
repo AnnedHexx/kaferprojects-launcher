@@ -12,6 +12,9 @@ export type EkoSettings = {
   minimizeOnPlay: boolean
   defaultServerId: number
 
+  // Android (solo se muestran en la app Android)
+  androidOpenGameOnJoin: boolean
+
   // Discord
   discordPresence: boolean
   richServers: boolean
@@ -39,11 +42,6 @@ export type EkoSettings = {
   securityConfirmations: boolean
   saveHistory: boolean
   clearHistoryOnExit: boolean
-  showPassword: boolean
-
-  // Notificaciones
-  notifyNewInstances: boolean
-  notifyDownloads: boolean
 
   // Avanzado
   advancedMode: boolean
@@ -54,6 +52,8 @@ export const defaultSettings: EkoSettings = {
   minimizeOnClose: false,
   minimizeOnPlay: true,
   defaultServerId: 1,
+
+  androidOpenGameOnJoin: true,
 
   discordPresence: true,
   richServers: true,
@@ -78,10 +78,6 @@ export const defaultSettings: EkoSettings = {
   securityConfirmations: true,
   saveHistory: true,
   clearHistoryOnExit: false,
-  showPassword: true,
-
-  notifyNewInstances: true,
-  notifyDownloads: true,
 
   advancedMode: false,
 }
