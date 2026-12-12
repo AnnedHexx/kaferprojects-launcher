@@ -18,6 +18,7 @@ export type SecureBridge = {
   setSession: (session: SecureSession) => Promise<{ ok: boolean; error?: string }>
   clearSession: () => Promise<boolean>
   setSecret: (name: string, value: string) => Promise<{ ok: boolean; error?: string }>
+  getSecret: (name: string) => Promise<string | null>
   hasSecret: (name: string) => Promise<boolean>
   deleteSecret: (name: string) => Promise<boolean>
 }
