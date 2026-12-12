@@ -15,6 +15,7 @@ import {
   profileBannerStyle,
   saveProfile,
 } from '@/lib/profiles'
+import { accountCreatedAt } from '@/lib/account-store'
 import type { Friend } from '@/lib/social-store'
 import { prepareImage } from '@/lib/media'
 import { useClosing } from '@/lib/use-closing'
@@ -60,7 +61,7 @@ export function ProfileModal({
     const stored = loadProfiles()[gamertag.trim().toLowerCase()]
     const base = stored || fallbackProfile(gamertag)
     if (own) {
-      const joinedAt = stored?.joinedAt || loadJoinedAt() || ensureJoinedAt()
+      const joinedAt = stored?.joinedAt || accountCreatedAt(gamertag) || loadJoinedAt(gamertag) || ensureJoinedAt(gamertag)
       return { ...base, joinedAt }
     }
     return base
@@ -70,8 +71,8 @@ export function ProfileModal({
 
   useEffect(() => {
     if (!own) return
-    ensureJoinedAt()
-  }, [own])
+    if (!profile.joinedAt) ensureJoinedAt(gamertag)
+  }, [own, gamertag, profile.joinedAt])
 
   const mutual = friends
     .filter((friend) => !friend.group)
@@ -102,7 +103,7 @@ export function ProfileModal({
       ...draft,
       gamertag,
       bio: draft.bio.trim(),
-      joinedAt: profile.joinedAt || ensureJoinedAt(),
+      joinedAt: profile.joinedAt || accountCreatedAt(gamertag) || ensureJoinedAt(gamertag),
       title: isAdmin ? draft.title?.trim() : undefined,
       nameColor: isAdmin ? draft.nameColor : undefined,
       nameFont: isAdmin ? draft.nameFont : undefined,
