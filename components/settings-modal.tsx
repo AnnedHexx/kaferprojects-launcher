@@ -1,11 +1,14 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Bell,
   Check,
   Cpu,
+  Eye,
+  ExternalLink,
+  EyeOff,
   Info,
+  MessageCircle,
   Play,
   RotateCw,
   Save,
@@ -21,12 +24,13 @@ import {
   normalizeHex,
 } from '@/lib/settings'
 import { clearJoinedServers } from '@/lib/servers'
+import { revealAccountPassword, confirmAndRememberPassword } from '@/lib/account-store'
 import { SkinFace } from '@/components/skin-face'
 import { useClosing } from '@/lib/use-closing'
+import { isAndroidPlatform, subscribeToPlatform } from '@/lib/android-bridge'
 
 type TabId =
   | 'general'
-  | 'notifications'
   | 'performance'
   | 'privacy'
   | 'account'
@@ -36,14 +40,57 @@ export type SettingsTab = TabId
 
 const tabs: { id: TabId; label: string; icon: React.ElementType }[] = [
   { id: 'general', label: 'General', icon: SlidersHorizontal },
-  { id: 'notifications', label: 'Notificaciones', icon: Bell },
   { id: 'performance', label: 'Rendimiento', icon: Cpu },
   { id: 'privacy', label: 'Privacidad', icon: Shield },
   { id: 'account', label: 'Cuenta', icon: User },
   { id: 'about', label: 'Acerca de KaferProjects', icon: Info },
 ]
 
-const APP_VERSION = '1.0.0'
+const APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || '1.0.3'
+
+// Releases de GitHub: el botón de actualizar lee el último release publicado y
+// ofrece el asset que corresponde a esta plataforma (.apk en Android, .exe en PC).
+const RELEASES_REPO = 'AnnedHexx/kaferprojects-launcher'
+const RELEASES_API = `https://api.github.com/repos/${RELEASES_REPO}/releases/latest`
+const RELEASES_PAGE = `https://github.com/${RELEASES_REPO}/releases/latest`
+
+/** Compara dos versiones semver simples ("1.0.10" > "1.0.9"). */
+function compareVersions(left: string, right: string): number {
+  const parse = (value: string) => value.replace(/^v/i, '').split('.').map((part) => parseInt(part, 10) || 0)
+  const a = parse(left)
+  const b = parse(right)
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const av = a[index] || 0
+    const bv = b[index] || 0
+    if (av > bv) return 1
+    if (av < bv) return -1
+  }
+  return 0
+}
+
+/**
+ * En móvil no existen los ajustes de escritorio.
+ * La plataforma se sigue en vivo: Capacitor puede marcarla después del primer render.
+ */
+function useIsAndroidPlatform(): boolean {
+  const [isAndroid, setIsAndroid] = useState(isAndroidPlatform)
+  useEffect(() => {
+    const sync = () => setIsAndroid(isAndroidPlatform())
+    sync()
+    return subscribeToPlatform(sync)
+  }, [])
+  return isAndroid
+}
+
+/** Abre enlaces de soporte en el navegador (nunca dentro del launcher). */
+function openExternalLink(url: string) {
+  if (typeof window === 'undefined') return
+  if (window.ekoLauncher?.openExternal) {
+    window.ekoLauncher.openExternal(url)
+    return
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
 
 function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (value: boolean) => void; label: string }) {
   return (
@@ -132,11 +179,82 @@ export function SettingsModal({
   onOpenProfile?: (gamertag: string) => void
 }) {
   const { closing, requestClose } = useClosing(onClose)
+  const isAndroid = useIsAndroidPlatform()
   const [tab, setTab] = useState<TabId>(initialTab)
+  const visibleTabs = tabs
+  const [deviceInfo, setDeviceInfo] = useState('')
+  // En Android la pestaña General muestra datos del propio dispositivo.
+  useEffect(() => {
+    if (!isAndroid) {
+      setDeviceInfo('')
+      return
+    }
+    let active = true
+    void (async () => {
+      try {
+        const info = await window.ekoLauncher?.getSystemInfo?.()
+        if (!active || !info) return
+        const parts = [info.platform, info.hostname, info.arch]
+          .map((value) => (value ? String(value) : ''))
+          .filter(Boolean)
+        if (parts.length) setDeviceInfo(parts.join(' · '))
+      } catch {}
+    })()
+    return () => {
+      active = false
+    }
+  }, [isAndroid])
   const [draft, setDraft] = useState<EkoSettings>(settings)
   const [saved, setSaved] = useState(false)
   const [assetError, setAssetError] = useState('')
-  const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'latest'>('idle')
+  const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'latest' | 'new' | 'error'>('idle')
+  const [updateVersion, setUpdateVersion] = useState('')
+  const [updateDownloadUrl, setUpdateDownloadUrl] = useState<string | null>(null)
+  const [revealedPassword, setRevealedPassword] = useState('')
+  const [passwordHint, setPasswordHint] = useState('')
+  const [passwordForm, setPasswordForm] = useState(false)
+  const [passwordDraft, setPasswordDraft] = useState('')
+  const holdingPassword = useRef(false)
+
+  /** Muestra la contraseña real de la cuenta mientras se mantiene pulsado el botón. */
+  async function revealPassword() {
+    holdingPassword.current = true
+    const tag = profile?.gamertag
+    if (!tag) {
+      setPasswordHint('Inicia sesión para ver la contraseña de tu cuenta.')
+      return
+    }
+    const saved = await revealAccountPassword(tag)
+    if (!holdingPassword.current) return
+    if (!saved) {
+      // Todavía no está guardada: se pide una vez y queda para siempre.
+      setPasswordHint('Escribe tu contraseña una vez para guardarla en este equipo. Después el botón la mostrará al instante.')
+      setPasswordForm(true)
+      return
+    }
+    setPasswordHint('')
+    setRevealedPassword(saved)
+  }
+
+  function hidePassword() {
+    holdingPassword.current = false
+    setRevealedPassword('')
+  }
+
+  async function savePasswordOnce() {
+    const tag = profile?.gamertag
+    if (!tag || !passwordDraft) return
+    const ok = await confirmAndRememberPassword(tag, passwordDraft)
+    if (!ok) {
+      setPasswordHint('Esa contraseña no coincide con la de tu cuenta.')
+      return
+    }
+    setRevealedPassword(passwordDraft)
+    setPasswordDraft('')
+    setPasswordForm(false)
+    setPasswordHint('Contraseña guardada en este equipo. Ya puedes verla cuando quieras.')
+    window.setTimeout(() => setRevealedPassword(''), 15000)
+  }
 
   const set = <K extends keyof EkoSettings>(key: K, value: EkoSettings[K]) =>
     setDraft((current) => ({ ...current, [key]: value }))
@@ -188,7 +306,7 @@ export function SettingsModal({
   }
 
   function handleReset() {
-    if (draft.securityConfirmations && !window.confirm('¿Restablecer todos los ajustes de KaferProjects Launcher?')) return
+    if (draft.securityConfirmations && !window.confirm('¿Restablecer todos los Ajustes de KaferProjects?')) return
     setDraft({ ...defaultSettings })
   }
 
@@ -207,9 +325,36 @@ export function SettingsModal({
     reader.readAsDataURL(file)
   }
 
-  function checkUpdates() {
+  async function checkUpdates() {
     setUpdateState('checking')
-    window.setTimeout(() => setUpdateState('latest'), 900)
+    setUpdateVersion('')
+    setUpdateDownloadUrl(null)
+    try {
+      const res = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' } })
+      if (!res.ok) throw new Error(`github-${res.status}`)
+      const data = (await res.json()) as {
+        tag_name?: string
+        html_url?: string
+        assets?: { name?: string; browser_download_url?: string }[]
+      }
+      const latest = (data.tag_name || '').replace(/^v/i, '')
+      if (!latest) throw new Error('sin-tag')
+      setUpdateVersion(latest)
+      if (compareVersions(latest, APP_VERSION) <= 0) {
+        setUpdateState('latest')
+        return
+      }
+      // Asset de esta plataforma; si el release aún no lo trae, se abre la página
+      // del release para que el enlace nunca quede muerto.
+      const asset = (data.assets || []).find((item) => {
+        const name = (item.name || '').toLowerCase()
+        return isAndroid ? name.endsWith('.apk') : name.endsWith('.exe')
+      })
+      setUpdateDownloadUrl(asset?.browser_download_url || data.html_url || RELEASES_PAGE)
+      setUpdateState('new')
+    } catch {
+      setUpdateState('error')
+    }
   }
 
   return (
@@ -222,9 +367,9 @@ export function SettingsModal({
           <nav className="settings-tabs" aria-label="Secciones de configuración">
             <div className="settings-tabs-brand">
               <strong>Configuración</strong>
-              <span>Ajustes de KaferProjects Launcher</span>
+              <span>Ajustes de KaferProjects</span>
             </div>
-            {tabs.map((item) => {
+            {visibleTabs.map((item) => {
               const Icon = item.icon
               return (
                 <button key={item.id} className={tab === item.id ? 'active' : ''} onClick={() => setTab(item.id)}>
@@ -239,18 +384,50 @@ export function SettingsModal({
               <>
                 <div className="settings-pane-head">
                   <h2>General</h2>
-                  <p>Comportamiento del launcher en Windows.</p>
+                  <p>{isAndroid ? 'Comportamiento del launcher en Android.' : 'Comportamiento del launcher en Windows.'}</p>
                 </div>
                 <div className="settings-body">
-                  <Row title="Iniciar con Windows" description="Abre KaferProjects Launcher al encender el equipo.">
-                    <Toggle checked={draft.startWithWindows} onChange={(v) => set('startWithWindows', v)} label="Iniciar con Windows" />
-                  </Row>
-                  <Row title="Minimizar al cerrar" description="Oculta el launcher en la bandeja en vez de cerrarlo.">
-                    <Toggle checked={draft.minimizeOnClose} onChange={(v) => set('minimizeOnClose', v)} label="Minimizar al cerrar" />
-                  </Row>
-                  <Row title="Minimizar al jugar" description="Oculta el launcher al unirte a una instancia.">
-                    <Toggle checked={draft.minimizeOnPlay} onChange={(v) => set('minimizeOnPlay', v)} label="Minimizar al jugar" />
-                  </Row>
+                  {isAndroid ? (
+                    <>
+                      <Row
+                        title="Abrir Minecraft al entrar"
+                        description="Al pulsar JUGAR se abre Minecraft y entra a la instancia. Si lo desactivas, solo se copia la IP para pegarla a mano."
+                      >
+                        <Toggle
+                          checked={draft.androidOpenGameOnJoin}
+                          onChange={(v) => set('androidOpenGameOnJoin', v)}
+                          label="Abrir Minecraft al entrar"
+                        />
+                      </Row>
+                      <p className="settings-note">
+                        {deviceInfo ? `Dispositivo: ${deviceInfo}.` : 'Leyendo los datos del dispositivo…'}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <Row title="Iniciar con Windows" description="Abre KaferProjects Launcher al encender el equipo.">
+                        <Toggle
+                          checked={draft.startWithWindows}
+                          onChange={(v) => set('startWithWindows', v)}
+                          label="Iniciar con Windows"
+                        />
+                      </Row>
+                      <Row title="Minimizar al cerrar" description="Oculta el launcher en la bandeja en vez de cerrarlo.">
+                        <Toggle
+                          checked={draft.minimizeOnClose}
+                          onChange={(v) => set('minimizeOnClose', v)}
+                          label="Minimizar al cerrar"
+                        />
+                      </Row>
+                      <Row title="Minimizar al jugar" description="Oculta el launcher al unirte a una instancia.">
+                        <Toggle
+                          checked={draft.minimizeOnPlay}
+                          onChange={(v) => set('minimizeOnPlay', v)}
+                          label="Minimizar al jugar"
+                        />
+                      </Row>
+                    </>
+                  )}
                   {servers && servers.length > 0 && (
                     <p className="settings-note">
                       No hay una instancia predeterminada: al abrir KaferProjects Launcher no se selecciona ninguna. Elige una desde
@@ -259,41 +436,6 @@ export function SettingsModal({
                   )}
                   <p className="settings-note">
                     KaferProjects Launcher está pensado para Minecraft Bedrock Edition. Los ajustes de Java no se incluyen.
-                  </p>
-                </div>
-              </>
-            )}
-
-            {tab === 'notifications' && (
-              <>
-                <div className="settings-pane-head">
-                  <h2>Notificaciones</h2>
-                  <p>Elige qué avisos quieres recibir de KaferProjects Launcher.</p>
-                </div>
-                <div className="settings-body">
-                  <Row
-                    title="Nueva instancia disponible"
-                    description="Te avisa cuando alguien publica una instancia nueva y tienes el launcher minimizado o en segundo plano."
-                  >
-                    <Toggle
-                      checked={draft.notifyNewInstances}
-                      onChange={(v) => set('notifyNewInstances', v)}
-                      label="Nueva instancia disponible"
-                    />
-                  </Row>
-                  <Row
-                    title="Descargas terminadas"
-                    description="Te avisa cuando los archivos de una instancia terminan de descargarse e instalarse."
-                  >
-                    <Toggle
-                      checked={draft.notifyDownloads}
-                      onChange={(v) => set('notifyDownloads', v)}
-                      label="Descargas terminadas"
-                    />
-                  </Row>
-                  <p className="settings-note">
-                    Si tienes el launcher abierto y enfocado, los avisos se muestran como tarjetas dentro del launcher;
-                    si está minimizado o en segundo plano, llegan como notificaciones de Windows.
                   </p>
                 </div>
               </>
@@ -312,12 +454,19 @@ export function SettingsModal({
                   <Row title="Animaciones reducidas" description="Menos movimiento en la interfaz.">
                     <Toggle checked={draft.reducedAnimations} onChange={(v) => set('reducedAnimations', v)} label="Animaciones reducidas" />
                   </Row>
-                  <Row title="Rich Presence de Discord" description="Muestra tu actividad de KaferProjects en Discord.">
-                    <Toggle checked={draft.discordPresence} onChange={(v) => set('discordPresence', v)} label="Rich Presence" />
-                  </Row>
-                  <Row title="Mostrar instancia en Discord" description="Solo muestra la instancia cuando estás jugando de verdad.">
-                    <Toggle checked={draft.richServers} onChange={(v) => set('richServers', v)} label="Mostrar instancia en Discord" />
-                  </Row>
+                  {!isAndroid && (
+                    <>
+                      <Row title="Rich Presence de Discord" description="Muestra tu actividad de KaferProjects en Discord.">
+                        <Toggle checked={draft.discordPresence} onChange={(v) => set('discordPresence', v)} label="Rich Presence" />
+                      </Row>
+                      <Row title="Mostrar instancia en Discord" description="Solo muestra la instancia cuando estás jugando de verdad.">
+                        <Toggle checked={draft.richServers} onChange={(v) => set('richServers', v)} label="Mostrar instancia en Discord" />
+                      </Row>
+                    </>
+                  )}
+                  {isAndroid && (
+                    <p className="settings-note">El estado de Discord solo existe en la versión de Windows.</p>
+                  )}
                 </div>
               </>
             )}
@@ -329,13 +478,62 @@ export function SettingsModal({
                   <p>Control de datos y confirmaciones.</p>
                 </div>
                 <div className="settings-body">
-                  <Row title="Ver tu contraseña" description="Muestra la contraseña de tu cuenta al iniciar sesión.">
-                    <Toggle
-                      checked={draft.showPassword}
-                      onChange={(v) => set('showPassword', v)}
-                      label="Ver contraseña"
-                    />
+                  <Row
+                    title="Contraseña de la cuenta"
+                    description="Mantén pulsado el botón para ver la contraseña real de tu cuenta. Se guarda cifrada con tu sesión, no en texto plano."
+                  >
+                    {passwordForm ? (
+                      <div className="password-save">
+                        <input
+                          type="password"
+                          className="settings-password-input"
+                          placeholder="Tu contraseña"
+                          value={passwordDraft}
+                          autoFocus
+                          onChange={(event) => setPasswordDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') void savePasswordOnce()
+                          }}
+                        />
+                        <button type="button" className="btn-primary" onClick={() => void savePasswordOnce()}>
+                          <Save /> Guardar
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          onClick={() => {
+                            setPasswordForm(false)
+                            setPasswordDraft('')
+                            setPasswordHint('')
+                          }}
+                        >
+                          <X />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`btn-ghost password-reveal${revealedPassword ? ' is-revealed' : ''}`}
+                        onPointerDown={(event) => {
+                          event.preventDefault()
+                          void revealPassword()
+                        }}
+                        onPointerUp={hidePassword}
+                        onPointerLeave={hidePassword}
+                        onPointerCancel={hidePassword}
+                        onContextMenu={(event) => event.preventDefault()}
+                      >
+                        {revealedPassword ? <EyeOff /> : <Eye />}
+                        {revealedPassword ? 'Suelta para ocultar' : 'Mantener pulsado'}
+                      </button>
+                    )}
                   </Row>
+                  {revealedPassword && (
+                    <p className="settings-note password-reveal-value">
+                      <code>{revealedPassword}</code>
+                    </p>
+                  )}
+                  {passwordHint && <p className="settings-note">{passwordHint}</p>}
                   <Row title="Confirmaciones de seguridad" description="Pide confirmación al cerrar sesión, añadir instancias o restablecer ajustes.">
                     <Toggle
                       checked={draft.securityConfirmations}
@@ -397,6 +595,14 @@ export function SettingsModal({
                       </button>
                     )}
                   </div>
+                  {isAndroid && (
+                    <Row
+                      title="Skin de Minecraft"
+                      description="Tu cabeza se registra por tu nombre de usuario. Si tu skin no está actualizada, entra a cualquier servidor Java con el plugin GeyserMC (Crossplay)."
+                    >
+                      <span />
+                    </Row>
+                  )}
                   <Row title="Cerrar sesión" description="Cierra la sesión actual y vuelve a la pantalla de acceso.">
                     <button
                       className="btn-ghost"
@@ -440,13 +646,39 @@ export function SettingsModal({
                     </button>
                     {updateState === 'latest' && (
                       <span className="settings-inline-note">
-                        <Check /> Estás en la última versión disponible ({APP_VERSION}).
+                        <Check /> Ya tienes la última versión (V{APP_VERSION}).
                       </span>
+                    )}
+                    {updateState === 'error' && (
+                      <span className="settings-inline-note is-error">
+                        No se pudo comprobar la actualización. Revisa tu conexión.
+                      </span>
+                    )}
+                    {updateState === 'new' && (
+                      <div className="settings-inline-note update-available">
+                        <Check /> Encontramos la nueva V{updateVersion}.
+                        {updateDownloadUrl && (
+                          <button
+                            className="btn-ghost update-download"
+                            onClick={() => openExternalLink(updateDownloadUrl)}
+                          >
+                            <ExternalLink /> Descargar
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                   <p className="about-credits">
-                    Launcher de Minecraft Bedrock. Créditos: KaferProjects. Soporte: x.com/Kafer_Projects
+                    Launcher de Minecraft Bedrock. Créditos: KaferProjects.
                   </p>
+                  <div className="settings-actions">
+                    <button className="btn-ghost" onClick={() => openExternalLink('https://discord.com/invite/JK7gZmNysM')}>
+                      <MessageCircle /> Soporte en Discord
+                    </button>
+                    <button className="btn-ghost" onClick={() => openExternalLink('https://x.com/Kafer_Projects')}>
+                      <ExternalLink /> x.com/Kafer_Projects
+                    </button>
+                  </div>
                 </div>
               </>
             )}
@@ -473,7 +705,7 @@ export function SettingsModal({
                 >
                   <X /> Descartar
                 </button>
-                <button className="btn-primary" onClick={handleSave} disabled={!dirty && !saved}>
+                <button className="btn-primary" data-sfx="confirm" onClick={handleSave} disabled={!dirty && !saved}>
                   <Save /> Guardar cambios
                 </button>
               </div>
