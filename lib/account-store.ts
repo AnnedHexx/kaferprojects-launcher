@@ -10,7 +10,9 @@
  */
 
 import { isAdminGamertag } from './roles'
-import { applyRemoteChange, fetchFreshConfig } from './remote-config'
+import { loadCachedConfig, type CloudAccount } from './admin-config'
+import { applyRemoteChange, fetchFreshConfig, isRemoteWriteEnabled } from './remote-config'
+import { isRelayEnabled, relayPost } from './relay'
 import {
   PBKDF2_ITERATIONS,
   base64ToBytes,
@@ -28,6 +30,10 @@ const ACCOUNTS_V2 = 'kafer.accounts.v2'
 const ACCOUNTS_V1 = 'kafer.accounts.v1'
 const LOCKOUT_KEY = 'kafer.lockout.v1'
 const SESSION_KEY = 'kafer.session.v1'
+// Copia de la sesión para dispositivos sin llavero del sistema (Android/web).
+// El WebView de la app tiene su propio almacenamiento aislado por el sistema,
+// así que localStorage sobrevive a cerrar la app; sessionStorage no.
+const SESSION_FALLBACK_KEY = 'kafer.session.fallback.v1'
 
 const MAX_ATTEMPTS = 5
 const BASE_LOCK_MS = 30_000
@@ -65,7 +71,7 @@ export type AccountRecord = {
 export type AuthSuccess = { ok: true; account: AccountRecord; vaultKey: CryptoKey }
 export type AuthFailure = {
   ok: false
-  code: 'no-account' | 'bad-password' | 'locked' | 'invalid' | 'exists' | 'crypto'
+  code: 'no-account' | 'bad-password' | 'locked' | 'invalid' | 'exists' | 'crypto' | 'offline'
   message: string
   retryAfter?: number
 }
@@ -262,6 +268,77 @@ async function legacySha256(text: string): Promise<string> {
     .join('')
 }
 
+/** Versión publicable en la nube: nunca lleva la contraseña, solo su verificador. */
+function toCloudAccount(record: AccountRecord): CloudAccount {
+  return {
+    gamertag: record.gamertag,
+    salt: record.salt,
+    iterations: record.iterations,
+    hash: record.hash,
+    vaultSalt: record.vaultSalt,
+    vaultIterations: record.vaultIterations,
+    createdAt: record.createdAt,
+  }
+}
+
+/**
+ * Publica la cuenta en la nube compartida si todavía no está. Sirve para que
+ * una cuenta creada antes de que existiera el token (o en un build sin nube)
+ * aparezca en el resto de dispositivos en cuanto su dueño inicia sesión desde
+ * uno que sí puede escribir.
+ */
+async function syncAccountToCloud(record: AccountRecord): Promise<void> {
+  // El relay deja publicar sin token en el cliente; si no hay relay, se usa el
+  // token del administrador (si está configurado en este equipo).
+  if (isRelayEnabled()) {
+    const result = await relayPost('/v1/accounts', { accounts: [toCloudAccount(record)] })
+    if (result.ok) return
+  }
+  if (!isRemoteWriteEnabled()) return
+  const key = record.gamertag.trim().toLowerCase()
+  try {
+    await applyRemoteChange((doc) => {
+      const exists = (doc.accounts || []).some(
+        (entry) => entry.gamertag.trim().toLowerCase() === key,
+      )
+      if (exists) return doc
+      return { ...doc, accounts: [...(doc.accounts || []), toCloudAccount(record)] }
+    })
+  } catch {}
+}
+
+/**
+ * Publica en la nube todas las cuentas que existan en este equipo y falten en
+ * el documento compartido. Se usa al configurar el token y al arrancar, para
+ * que las cuentas creadas cuando la nube no estaba configurada aparezcan en el
+ * resto de dispositivos sin tener que volver a registrarse.
+ * Devuelve cuántas cuentas se publicaron.
+ */
+export async function syncLocalAccountsToCloud(): Promise<number> {
+  const local = Object.values(loadAccountsV2())
+  if (local.length === 0) return 0
+  if (isRelayEnabled()) {
+    const result = await relayPost('/v1/accounts', { accounts: local.map(toCloudAccount) })
+    if (result.ok) return result.changed ? local.length : 0
+  }
+  if (!isRemoteWriteEnabled()) return 0
+  let published = 0
+  try {
+    await applyRemoteChange((doc) => {
+      const existing = new Set(
+        (doc.accounts || []).map((entry) => entry.gamertag.trim().toLowerCase()),
+      )
+      const missing = local.filter((record) => !existing.has(record.gamertag.trim().toLowerCase()))
+      published = missing.length
+      if (missing.length === 0) return doc
+      return { ...doc, accounts: [...(doc.accounts || []), ...missing.map(toCloudAccount)] }
+    })
+  } catch {
+    return 0
+  }
+  return published
+}
+
 async function createRecord(gamertag: string, password: string): Promise<{ record: AccountRecord; vaultKey: CryptoKey }> {
   const salt = randomBytes(16)
   const vaultSalt = randomBytes(16)
@@ -291,7 +368,73 @@ export function hasAccounts(): boolean {
   return Object.keys(loadAccountsV2()).length > 0 || Object.keys(loadLegacyAccounts()).length > 0
 }
 
+const PASSWORD_SECRET_PREFIX = 'account.password.'
+
+function passwordSecretName(gamertag: string): string {
+  return `${PASSWORD_SECRET_PREFIX}${normalizeGamertag(gamertag).toLowerCase()}`
+}
+
+/**
+ * Guarda la contraseña de la cuenta cifrada con el llavero del sistema
+ * (DPAPI en Windows) para poder mostrarla luego en Ajustes > Privacidad.
+ * Solo se llama después de un inicio de sesión o registro correcto.
+ */
+export async function rememberAccountPassword(gamertag: string, password: string): Promise<boolean> {
+  const bridge = secureBridge()
+  if (!bridge || !password) return false
+  try {
+    const result = await bridge.setSecret(passwordSecretName(gamertag), password)
+    return result?.ok === true
+  } catch {
+    return false
+  }
+}
+
+export async function revealAccountPassword(gamertag: string): Promise<string> {
+  const bridge = secureBridge()
+  if (!bridge) return ''
+  try {
+    const value = await bridge.getSecret(passwordSecretName(gamertag))
+    return typeof value === 'string' ? value : ''
+  } catch {
+    return ''
+  }
+}
+
+/** Guarda la contraseña tras comprobarla contra el verificador de la cuenta. */
+export async function confirmAndRememberPassword(gamertag: string, password: string): Promise<boolean> {
+  const key = normalizeGamertag(gamertag).toLowerCase()
+  const record = loadAccountsV2()[key]
+  if (!record || !password) return false
+  try {
+    const verifier = await derivePasswordVerifier(password, base64ToBytes(record.salt), record.iterations)
+    if (!constantTimeEqual(verifier, record.hash)) return false
+  } catch {
+    return false
+  }
+  return rememberAccountPassword(record.gamertag, password)
+}
+
+/**
+ * Fecha de alta de la cuenta. Sale del registro local y, si no está, de la
+ * copia en la nube: así el "se unió el..." es el mismo en todos los equipos.
+ */
+export function accountCreatedAt(gamertag: string): string {
+  const key = normalizeGamertag(gamertag).toLowerCase()
+  if (!key) return ''
+  const local = loadAccountsV2()[key]
+  if (local?.createdAt) return local.createdAt
+  const cached = loadCachedConfig()
+  return cached.accounts?.find((entry) => entry.gamertag.trim().toLowerCase() === key)?.createdAt || ''
+}
+
 export async function registerAccount(gamertag: string, password: string): Promise<AuthResult> {
+  const result = await registerAccountInner(gamertag, password)
+  if (result.ok) await rememberAccountPassword(result.account.gamertag, password)
+  return result
+}
+
+async function registerAccountInner(gamertag: string, password: string): Promise<AuthResult> {
   const clean = normalizeGamertag(gamertag)
   const tagError = validateGamertag(clean)
   if (tagError) return { ok: false, code: 'invalid', message: tagError }
@@ -309,8 +452,10 @@ export async function registerAccount(gamertag: string, password: string): Promi
 
   // Bloqueo global: nadie más en la red puede registrar el mismo gamertag.
   try {
-    const cloud = await fetchFreshConfig()
-    if (cloud?.accounts?.some((entry) => entry.gamertag.toLowerCase() === key)) {
+    // Si `fetchFreshConfig()` devuelve null (HTTP 304, sin cambios) la copia
+    // buena es la caché local, no "no hay cuentas".
+    const cloud = (await fetchFreshConfig()) ?? loadCachedConfig()
+    if ((cloud.accounts || []).some((entry) => entry.gamertag.trim().toLowerCase() === key)) {
       return {
         ok: false,
         code: 'exists',
@@ -328,21 +473,7 @@ export async function registerAccount(gamertag: string, password: string): Promi
     saveAccountsV2(accounts)
     clearFailures(clean)
     // Publicar la cuenta en la nube para que Android y PC compartan el login.
-    void applyRemoteChange((doc) => ({
-      ...doc,
-      accounts: [
-        ...(doc.accounts || []).filter((entry) => entry.gamertag.toLowerCase() !== key),
-        {
-          gamertag: record.gamertag,
-          salt: record.salt,
-          iterations: record.iterations,
-          hash: record.hash,
-          vaultSalt: record.vaultSalt,
-          vaultIterations: record.vaultIterations,
-          createdAt: record.createdAt,
-        },
-      ],
-    })).catch(() => {})
+    void syncAccountToCloud(record)
     return { ok: true, account: record, vaultKey }
   } catch (error) {
     return {
@@ -354,6 +485,12 @@ export async function registerAccount(gamertag: string, password: string): Promi
 }
 
 export async function authenticate(gamertag: string, password: string): Promise<AuthResult> {
+  const result = await authenticateInner(gamertag, password)
+  if (result.ok) await rememberAccountPassword(result.account.gamertag, password)
+  return result
+}
+
+async function authenticateInner(gamertag: string, password: string): Promise<AuthResult> {
   const clean = normalizeGamertag(gamertag)
   const tagError = validateGamertag(clean)
   if (tagError) return { ok: false, code: 'invalid', message: tagError }
@@ -391,6 +528,9 @@ export async function authenticate(gamertag: string, password: string): Promise<
       }
       clearFailures(clean)
       const vaultKey = await deriveVaultKey(password, base64ToBytes(record.vaultSalt), record.vaultIterations)
+      // Si esta cuenta se creó cuando el equipo no podía publicar, se sube
+      // ahora para que móvil y PC compartan el mismo login.
+      void syncAccountToCloud(record)
       return { ok: true, account: record, vaultKey }
     }
 
@@ -420,15 +560,22 @@ export async function authenticate(gamertag: string, password: string): Promise<
       delete legacy[key]
       saveLegacyAccounts(legacy)
       clearFailures(clean)
+      void syncAccountToCloud(migrated)
       return { ok: true, account: migrated, vaultKey }
     }
 
     // Cuenta de la nube: permite entrar desde cualquier dispositivo (ej. la
     // cuenta creada en PC se usa igual en Android). Se guarda local para
     // poder entrar sin conexión la próxima vez.
+    let cloudChecked = false
     try {
-      const cloud = await fetchFreshConfig()
-      const remote = cloud?.accounts?.find((entry) => entry.gamertag.toLowerCase() === key)
+      // `fetchFreshConfig()` devuelve null cuando no hay cambios (HTTP 304).
+      // Sin la caché, el login diría "no existe" con la cuenta delante.
+      const cloud = (await fetchFreshConfig()) ?? loadCachedConfig()
+      cloudChecked = true
+      const remote = (cloud.accounts || []).find(
+        (entry) => entry.gamertag.trim().toLowerCase() === key,
+      )
       if (remote) {
         const verifier = await derivePasswordVerifier(password, base64ToBytes(remote.salt), remote.iterations)
         if (!constantTimeEqual(verifier, remote.hash)) {
@@ -461,7 +608,16 @@ export async function authenticate(gamertag: string, password: string): Promise<
         return { ok: true, account: record, vaultKey }
       }
     } catch {
-      // Sin conexión: se cae al error de "no existe".
+      // Sin conexión no se puede afirmar que la cuenta no exista.
+    }
+
+    if (!cloudChecked) {
+      return {
+        ok: false,
+        code: 'offline',
+        message:
+          'No se pudo comprobar tu cuenta en la nube (sin conexión o Gist no disponible). Revisa la conexión e inténtalo de nuevo.',
+      }
     }
 
     return {
@@ -493,11 +649,20 @@ export async function persistSession(gamertag: string, vaultKey: CryptoKey, reme
     }
     const bridge = secureBridge()
     if (bridge) {
-      const result = await bridge.setSession(session)
-      if (result?.ok) return
+      try {
+        const result = await bridge.setSession(session)
+        if (result?.ok) {
+          // Si antes se guardó una copia local, ya no hace falta.
+          window.localStorage.removeItem(SESSION_FALLBACK_KEY)
+          window.sessionStorage.removeItem(SESSION_KEY)
+          return
+        }
+      } catch {}
     }
-    // Sin Electron: la sesión solo dura mientras la pestaña siga abierta.
-    window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(session))
+    // Sin llavero (Android/web): se guarda en el almacenamiento privado de la
+    // app para no pedir la cuenta otra vez cada vez que se cierra.
+    window.localStorage.setItem(SESSION_FALLBACK_KEY, JSON.stringify(session))
+    window.sessionStorage.removeItem(SESSION_KEY)
   } catch {}
 }
 
@@ -510,7 +675,11 @@ export async function restoreSession(): Promise<RestoredSession | null> {
   } catch {}
   if (!session) {
     try {
-      const raw = window.sessionStorage.getItem(SESSION_KEY)
+      // Preferimos la copia persistente; sessionStorage solo se usa para
+      // sesiones abiertas con versiones anteriores.
+      const raw =
+        window.localStorage.getItem(SESSION_FALLBACK_KEY) ||
+        window.sessionStorage.getItem(SESSION_KEY)
       if (raw) session = JSON.parse(raw) as SecureSession
     } catch {}
   }
@@ -529,6 +698,9 @@ export async function restoreSession(): Promise<RestoredSession | null> {
 }
 
 export async function clearStoredSession(): Promise<void> {
+  try {
+    window.localStorage.removeItem(SESSION_FALLBACK_KEY)
+  } catch {}
   try {
     window.sessionStorage.removeItem(SESSION_KEY)
   } catch {}
