@@ -1,7 +1,7 @@
 {
   "name": "kaferprojects-launcher",
   "productName": "KaferProjects Launcher",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Launcher de Minecraft Bedrock con instancias de la red KaferProjects.",
   "author": "KaferProjects",
   "private": true,
@@ -13,9 +13,11 @@
     "desktop": "next build && electron .",
     "desktop:installer": "next build && electron . --installer",
     "desktop:reinstall": "electron . --installer",
-    "dist": "next build && electron-builder --win nsis --publish never"
+    "dist": "next build && electron-builder --win nsis --publish never",
+    "cloud:pull": "node scripts/sync-cloud-folder.mjs"
   },
   "dependencies": {
+    "@sentry/react": "^11.21.0",
     "@xhayper/discord-rpc": "^1.5.1"
   },
   "devDependencies": {
@@ -30,7 +32,7 @@
     "electron": "^44.9.2",
     "electron-builder": "^26.15.3",
     "lucide-react": "^1.16.0",
-    "next": "16.4.3",
+    "next": "16.5.1",
     "postcss": "^8.5",
     "react": "^19",
     "react-dom": "^19",
@@ -45,7 +47,11 @@
     "productName": "KaferProjects Launcher",
     "asar": false,
     "compression": "maximum",
-    "electronLanguages": ["es", "en-US", "en-GB"],
+    "electronLanguages": [
+      "es",
+      "en-US",
+      "en-GB"
+    ],
     "directories": {
       "output": "dist"
     },
