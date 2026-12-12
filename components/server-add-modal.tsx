@@ -4,26 +4,24 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   FileArchive,
-  Globe,
   ImagePlus,
+  KeyRound,
   Link2,
-  Lock,
   Palette,
   Plus,
   Search,
   Server,
-  Ticket,
   Trash2,
   Upload,
   Wand2,
   X,
 } from 'lucide-react'
 import type { CustomServer, ServerAddon } from '@/lib/servers'
-import { createAddonFileId, deleteAddonBlob, saveAddonBlob } from '@/lib/addon-store'
+import { createAddonFileId, deleteAddonBlob, saveAddonFile } from '@/lib/addon-store'
 import { useClosing } from '@/lib/use-closing'
 import { PlayProperties } from '@/components/play-customizer'
 import { type PlayButtonConfig, normalizePlayButton } from '@/lib/play-button'
-import { consumeInstanceCode, validateInstanceCode } from '@/lib/instance-codes'
+import { generateInstanceCode, isValidInstanceCode, normalizeInstanceCode } from '@/lib/instance-codes'
 
 const ADDON_EXTENSIONS = ['.mcaddon', '.mcpack']
 
@@ -57,7 +55,7 @@ export function ServerAddModal({
   onUpdate,
   initial,
   isAdmin,
-  gamertag,
+  existingCodes,
   onPreviewButton,
   previewControlRef,
 }: {
@@ -67,7 +65,8 @@ export function ServerAddModal({
   initial?: CustomServer | null
   securityConfirmations: boolean
   isAdmin?: boolean
-  gamertag?: string
+  /** Códigos ya usados: el generador evita repetirlos. */
+  existingCodes?: string[]
   /** Muestra el botón JUGAR del menú con el diseño que se está editando. */
   onPreviewButton?: (preview: { config: PlayButtonConfig; fallbackColor: string } | null) => void
   /** Permite que el menú actualice la posición del botón al arrastrarlo. */
@@ -84,7 +83,6 @@ export function ServerAddModal({
   const [background, setBackground] = useState(initial?.background || '')
   const [buttonColor, setButtonColor] = useState(initial?.buttonColor || '#7F49B4')
   const [buttonColorHex, setButtonColorHex] = useState(initial?.buttonColor || '#7F49B4')
-  const [isPrivate, setIsPrivate] = useState(initial?.private || false)
   const [button, setButton] = useState<PlayButtonConfig>(() => normalizePlayButton(initial?.button))
   const [showButtonEditor, setShowButtonEditor] = useState(false)
   const [description, setDescription] = useState(initial?.description || '')
@@ -99,11 +97,11 @@ export function ServerAddModal({
   const [scanning, setScanning] = useState(false)
   const [scanResults, setScanResults] = useState<{ port: number; motd?: string; players?: number; maxPlayers?: number; version?: string; offline?: boolean }[] | null>(null)
   const [scanError, setScanError] = useState('')
-  const requiresCode = !editing && !isAdmin
-  const [step, setStep] = useState<'code' | 'form'>(requiresCode ? 'code' : 'form')
-  const [instanceCode, setInstanceCode] = useState('')
+  const taken = (existingCodes || [])
+    .map((entry) => entry.trim().toUpperCase())
+    .filter((entry) => entry !== String(initial?.code || '').toUpperCase())
+  const [code, setCode] = useState(() => initial?.code || generateInstanceCode(taken))
   const [codeError, setCodeError] = useState('')
-  const [validatedCode, setValidatedCode] = useState<{ id: string; code: string } | null>(null)
 
   // Archivos que se han escrito en IndexedDB durante esta sesión del modal.
   const createdFileIds = useRef<string[]>([])
@@ -167,12 +165,12 @@ export function ServerAddModal({
       const next: ServerAddon[] = []
       for (const file of accepted) {
         const id = createAddonFileId()
-        await saveAddonBlob(id, file)
+        const size = await saveAddonFile(id, file)
         createdFileIds.current.push(id)
         next.push({
           fileId: id,
           fileName: file.name,
-          size: file.size,
+          size,
           name: packName(file.name),
           version: '1',
         })
@@ -227,18 +225,6 @@ export function ServerAddModal({
     }
   }
 
-  function confirmCode() {
-    const check = validateInstanceCode(instanceCode)
-    if (!check.ok) {
-      setCodeError(check.message)
-      return
-    }
-    setValidatedCode({ id: check.codeId || '', code: instanceCode.trim().toUpperCase() })
-    setCodeError('')
-    setError('')
-    setStep('form')
-  }
-
   function submit() {
     if (!name.trim()) {
       setError('Ponle un nombre a la instancia.')
@@ -254,16 +240,16 @@ export function ServerAddModal({
       return
     }
 
-    let instanceCodeId = ''
-    if (requiresCode) {
-      const check = validateInstanceCode(validatedCode?.code || '')
-      if (!check.ok) {
-        setStep('code')
-        setCodeError(check.message)
-        return
-      }
-      instanceCodeId = check.codeId || validatedCode?.id || ''
+    const finalCode = normalizeInstanceCode(code)
+    if (!isValidInstanceCode(finalCode)) {
+      setCodeError('El código debe tener el formato ABCD-1234.')
+      return
     }
+    if (taken.includes(finalCode)) {
+      setCodeError('Ese código ya lo usa otra instancia. Genera otro o escribe uno distinto.')
+      return
+    }
+    setCodeError('')
 
     const cleanPacks = packs.filter((pack) => pack.fileId || pack.url)
     for (const fileId of removedFileIds.current) void deleteAddonBlob(fileId)
@@ -281,7 +267,8 @@ export function ServerAddModal({
       button,
       addons: cleanPacks,
       addon: cleanPacks[0],
-      private: isPrivate,
+      code: finalCode,
+      private: true,
     }
 
     if (editing && initial) {
@@ -294,7 +281,6 @@ export function ServerAddModal({
       available: true,
       ...payload,
     })
-    if (instanceCodeId) consumeInstanceCode(instanceCodeId, gamertag || '')
     requestClose()
   }
 
@@ -314,87 +300,12 @@ export function ServerAddModal({
     )
   }
 
-  // Paso previo para usuarios sin admin: validar el código antes de crear la instancia.
-  if (requiresCode && step === 'code') {
-    return (
-      <div className={`server-modal-backdrop ${closing ? 'closing' : ''}`} onClick={handleClose}>
-        <section
-          className="server-add-modal instance-code-gate"
-          onClick={(event) => event.stopPropagation()}
-          aria-label="Código para crear instancia"
-        >
-          <header className="instance-head">
-            <div>
-              <div className="modal-kicker">KAFERPROJECTS / PASO 1 DE 2</div>
-              <h1>Crear instancia</h1>
-              <p>Escribe el código que te dio un administrador. Después podrás rellenar los datos de tu instancia.</p>
-            </div>
-            <button className="modal-close instance-close" onClick={handleClose} aria-label="Cerrar">
-              <X />
-            </button>
-          </header>
-
-          <div className="instance-body">
-            <section className="instance-section instance-code-section">
-              <header className="instance-section-head">
-                <Ticket />
-                <div>
-                  <strong>Código para crear instancia</strong>
-                  <span>Cada código tiene una duración y un número máximo de instancias.</span>
-                </div>
-              </header>
-              <label className="server-field">
-                <span>Código</span>
-                <div className="input-wrap">
-                  <Ticket />
-                  <input
-                    autoFocus
-                    value={instanceCode}
-                    onChange={(event) => {
-                      setInstanceCode(event.target.value.toUpperCase())
-                      setCodeError('')
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') confirmCode()
-                    }}
-                    placeholder="XXXX-XXXX"
-                    autoComplete="off"
-                    spellCheck={false}
-                    maxLength={32}
-                    aria-required="true"
-                  />
-                </div>
-              </label>
-              {codeError && <p className="settings-error">{codeError}</p>}
-              <p className="server-addon-hint">
-                Si no tienes código, pídeselo a un administrador de KaferProjects.
-              </p>
-            </section>
-          </div>
-
-          <footer className="instance-actions">
-            <div>
-              <button className="btn-ghost" onClick={handleClose}>
-                Cancelar
-              </button>
-              <button className="btn-primary" onClick={confirmCode}>
-                <Ticket /> Continuar
-              </button>
-            </div>
-          </footer>
-        </section>
-      </div>
-    )
-  }
-
   return (
     <div className={`server-modal-backdrop ${closing ? 'closing' : ''}`} onClick={handleClose}>
       <section className="server-add-modal" onClick={(event) => event.stopPropagation()} aria-label="Añadir instancia">
         <header className="instance-head">
           <div>
-            <div className="modal-kicker">
-              {requiresCode ? 'KAFERPROJECTS / PASO 2 DE 2' : 'KAFERPROJECTS / INSTANCIA'}
-            </div>
+            <div className="modal-kicker">KAFERPROJECTS / INSTANCIA</div>
             <h1>{editing ? 'Editar instancia' : 'Nueva instancia'}</h1>
             <p>
               {editing
@@ -466,24 +377,51 @@ export function ServerAddModal({
               )}
             </div>
 
-            <div className="server-visibility">
-              <button
-                type="button"
-                className={`visibility-btn ${!isPrivate ? 'active' : ''}`}
-                onClick={() => setIsPrivate(false)}
-              >
-                <Globe /> <strong>Pública</strong>
-                <span>Visible para todos los usuarios</span>
-              </button>
-              <button
-                type="button"
-                className={`visibility-btn ${isPrivate ? 'active' : ''}`}
-                onClick={() => setIsPrivate(true)}
-              >
-                <Lock /> <strong>Privada</strong>
-                <span>Solo visible para ti</span>
-              </button>
-            </div>
+            <p className="server-addon-hint">
+              Todas las instancias son privadas: solo las ve quien añada su código.
+            </p>
+          </section>
+
+          <section className="instance-section instance-code-section">
+            <header className="instance-section-head">
+              <KeyRound />
+              <div>
+                <strong>Código de la instancia</strong>
+                <span>Con este código los jugadores podrán añadirla</span>
+              </div>
+            </header>
+            <label className="server-field">
+              <span>Código</span>
+              <div className="input-wrap instance-code-input">
+                <KeyRound />
+                <input
+                  value={code}
+                  onChange={(event) => {
+                    setCode(normalizeInstanceCode(event.target.value))
+                    setCodeError('')
+                  }}
+                  placeholder="ABCD-1234"
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={9}
+                />
+                <button
+                  type="button"
+                  className="instance-code-generate"
+                  onClick={() => {
+                    setCode(generateInstanceCode(taken))
+                    setCodeError('')
+                  }}
+                >
+                  <Wand2 /> Generar
+                </button>
+              </div>
+            </label>
+            {codeError && <p className="settings-error">{codeError}</p>}
+            <p className="server-addon-hint">
+              Puedes escribir uno personalizado o generar uno aleatorio. Compártelo solo con quienes
+              deban entrar.
+            </p>
           </section>
 
           <section className="instance-section">
@@ -675,7 +613,7 @@ export function ServerAddModal({
             <button className="btn-ghost" onClick={handleClose}>
               Cancelar
             </button>
-            <button className="btn-primary" onClick={submit}>
+            <button className="btn-primary" data-sfx="confirm" onClick={submit}>
               {editing ? 'Guardar cambios' : (<><Plus /> Añadir instancia</>)}
             </button>
           </div>
