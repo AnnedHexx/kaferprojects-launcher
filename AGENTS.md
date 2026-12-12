@@ -7,3 +7,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
 
 <!-- END:nextjs-agent-rules -->
+
+## Versión: fija en 1.0.3
+
+La versión se queda **siempre en 1.0.3** (`package.json` y `android-app/package.json`). No subirla nunca (ni 1.0.4, ni 1.0.5, ni nada). Todo cambio se entrega sobre 1.0.3 y los artefactos se regeneran con esos mismos nombres: `dist/KaferProjects-Android-1.0.3.apk` y `dist/KaferProjects-Setup-1.0.3.exe`.
