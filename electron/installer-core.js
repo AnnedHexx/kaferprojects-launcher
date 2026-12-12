@@ -67,7 +67,7 @@ async function installTo({ root, installPath, runtimeRoot = null, onProgress = (
     const manifest = {
       name: 'kaferprojects-launcher',
       productName: 'KaferProjects Launcher',
-      version: '1.0.0',
+      version: '1.0.3',
       private: true,
       main: 'electron/main.js',
     }
