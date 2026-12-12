@@ -47,6 +47,9 @@ export type CustomServer = {
   /** Si es true, la instancia es privada: solo se guarda en el baúl local,
    *  no se publica en la nube ni se muestra a otros usuarios. */
   private?: boolean
+  /** Código privado con el que otros usuarios pueden añadir la instancia
+   *  (formato ABCD-1234). Nunca se muestra en la lista de instancias. */
+  code?: string
 }
 
 /** Clave antigua (sin cifrar). Solo se usa para migrar datos existentes. */
@@ -117,10 +120,12 @@ export function normalizeServers(input: unknown): CustomServer[] {
         ? server.addons.map(cleanAddon).filter((item): item is ServerAddon => Boolean(item))
         : []
       const legacy = cleanAddon(server.addon)
+      const rawCode = typeof server.code === 'string' ? server.code.trim().toUpperCase() : ''
       return {
         ...server,
         pinned: Boolean(server.pinned),
         private: Boolean(server.private),
+        code: /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(rawCode) ? rawCode : undefined,
         buttonColor:
           typeof server.buttonColor === 'string' && /^#[0-9a-f]{6}$/i.test(server.buttonColor.trim())
             ? server.buttonColor.trim().toLowerCase()
