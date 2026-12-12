@@ -1,5 +1,7 @@
 'use client'
 
+import { trackLogin } from '@/lib/telemetry'
+
 // Client ID de Azure (Application ID) de KaferProjects Launcher.
 export const MICROSOFT_CLIENT_ID = '58dbac06-a954-46b4-991c-57192c82cd32'
 
@@ -53,6 +55,7 @@ async function proxyRequest(options: {
 }
 
 export async function requestDeviceCode(): Promise<DeviceCodeInfo> {
+  trackLogin('código de dispositivo solicitado')
   const reg = await proxyRequest({
     url: `${LOGIN_BASE}/devicecode`,
     method: 'POST',
@@ -62,6 +65,7 @@ export async function requestDeviceCode(): Promise<DeviceCodeInfo> {
 
   const data = (reg.data || {}) as Record<string, string>
   if (!reg.ok) {
+    trackLogin('fallo al pedir el código', { status: reg.status, error: data.error || reg.error })
     throw new Error(
       data.error_description ||
         data.error ||
@@ -110,14 +114,15 @@ export async function pollForToken(info: DeviceCodeInfo): Promise<PollResult> {
     return { status: 'error', error: 'El código expiró. Inténtalo de nuevo.' }
   }
   if (!response.ok || data.error || !data.access_token) {
-    return {
-      status: 'error',
-      error: data.error_description || data.error || response.error || 'No se pudo completar el acceso con Microsoft.',
-    }
+    const error = data.error_description || data.error || response.error || 'No se pudo completar el acceso con Microsoft.'
+    trackLogin('error de acceso', { status: response.status, error })
+    return { status: 'error', error }
   }
 
   const fromIdToken = decodeIdToken(data.id_token)
+  trackLogin('token de Microsoft recibido')
   const profile = await resolveProfile(data.access_token, fromIdToken)
+  trackLogin('sesión iniciada', { gamertag: profile.gamertag, aviso: Boolean(profile.warning) })
   return { status: 'done', profile }
 }
 
