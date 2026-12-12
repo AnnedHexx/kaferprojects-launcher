@@ -6,6 +6,13 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
+// La versión nativa sale de package.json, igual que la del bundle web (y por
+// tanto la de la telemetría): un solo sitio que actualizar.
+def packageJsonText = file("../../package.json").text
+def packageVersion = (packageJsonText =~ /"version"\s*:\s*"([^"]+)"/)[0][1]
+def versionParts = packageVersion.tokenize('.').collect { it as int }
+def packageVersionCode = versionParts[0] * 100 + versionParts[1] * 10 + versionParts[2]
+
 android {
     namespace "net.ekoclient.android"
     compileSdk rootProject.ext.compileSdkVersion
@@ -13,8 +20,8 @@ android {
         applicationId "net.ekoclient.android"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 103
-        versionName "1.0.3"
+        versionCode packageVersionCode
+        versionName packageVersion
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -29,6 +36,11 @@ android {
                 storePassword keystoreProperties['storePassword']
                 keyAlias keystoreProperties['keyAlias']
                 keyPassword keystoreProperties['keyPassword']
+                // Firma v1 (JAR) además de v2/v3: sin ella algunos aparatos y
+                // gestores de archivos antiguos rechazan el APK con
+                // "el paquete no es válido".
+                v1SigningEnabled true
+                v2SigningEnabled true
             }
         }
     }
