@@ -1,5 +1,8 @@
 package net.ekoclient.android;
 
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 
 import androidx.core.view.WindowCompat;
@@ -14,6 +17,26 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(EkoNativePlugin.class);
         super.onCreate(savedInstanceState);
         enableImmersiveMode();
+        requestNotificationPermission();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        EkoNativePlugin.setAppForeground(getBridge() != null ? getBridge().getWebView() : null, true);
+    }
+
+    @Override
+    public void onPause() {
+        EkoNativePlugin.setAppForeground(getBridge() != null ? getBridge().getWebView() : null, false);
+        super.onPause();
+    }
+
+    /** Desde Android 13 las notificaciones necesitan permiso explícito del usuario. */
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, 9001);
     }
 
     /**
