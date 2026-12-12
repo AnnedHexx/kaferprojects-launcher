@@ -22,9 +22,8 @@ contextBridge.exposeInMainWorld('ekoLauncher', {
   pingServer: (options) => ipcRenderer.invoke('server:ping', options),
   discoverServer: (options) => ipcRenderer.invoke('server:discover', options),
   joinGame: (options) => ipcRenderer.invoke('game:join', options),
-  aternosStatus: (options) => ipcRenderer.invoke('aternos:status', options),
-  aternosLogin: () => ipcRenderer.invoke('aternos:login'),
   getLocalSkin: (options) => ipcRenderer.invoke('skin:local', options),
+  getAllLocalSkins: () => ipcRenderer.invoke('skin:local-all'),
   installAddon: (options) => ipcRenderer.invoke('addon:install', options),
   installAddonFile: (options) => ipcRenderer.invoke('addon:install-file', options),
   revealAddon: (filePath) => ipcRenderer.invoke('addon:reveal', filePath),
@@ -39,6 +38,7 @@ contextBridge.exposeInMainWorld('kaferSecurity', {
   setSession: (session) => ipcRenderer.invoke('security:set-session', session),
   clearSession: () => ipcRenderer.invoke('security:clear-session'),
   setSecret: (name, value) => ipcRenderer.invoke('security:set-secret', { name, value }),
+  getSecret: (name) => ipcRenderer.invoke('security:get-secret', { name }),
   hasSecret: (name) => ipcRenderer.invoke('security:has-secret', { name }),
   deleteSecret: (name) => ipcRenderer.invoke('security:delete-secret', { name }),
 })
