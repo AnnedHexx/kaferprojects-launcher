@@ -6,7 +6,7 @@ Capacitor, con un plugin nativo para las funciones que la web no puede hacer sol
 ## APK generado
 
 ```
-dist/EKOClient-Android-1.0.3.apk
+dist/KaferProjects-Android-1.0.3.apk
 ```
 
 - Paquete: `net.ekoclient.android`
@@ -37,7 +37,10 @@ C:\Users\Home\AppData\Local\Android\Sdk
 
 ## Recompilar
 
-Desde `extracted`:
+**Importante:** compila siempre desde la carpeta real del proyecto
+(`KaferProjects Launcher`), nunca desde una copia como `extracted/`. Las copias
+antiguas no tienen `.env.local` ni el código actual, y producen un APK aislado
+que no ve las cuentas ni las instancias de la nube.
 
 ```bat
 npm run build
@@ -46,6 +49,9 @@ npx cap sync android
 cd android
 gradlew.bat assembleRelease
 ```
+
+La URL de la nube va como valor por defecto en `lib/remote-config.ts`, así que
+el APK apunta al mismo Gist que la app de PC aunque no exista `.env.local`.
 
 Salida:
 
