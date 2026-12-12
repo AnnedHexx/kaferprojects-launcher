@@ -16,10 +16,12 @@ name: Firmar instalador Windows
 #   5. En GitHub → Settings → Secrets and variables → Actions añade:
 #        - SIGNPATH_API_TOKEN         (token del paso 4)
 #        - SIGNPATH_ORGANIZATION_ID   (lo da SignPath)
-#        - KAFER_CONFIG_TOKEN         (token de Gist del panel admin)
-#        - KAFER_CONFIG_GIST_ID
-#        - KAFER_CONFIG_URL
-#   6. Listo: cada tag "v*" genera un instalador FIRMADO en Releases.
+#        - KAFER_CONFIG_GIST_ID       (público: ID del Gist)
+#        - KAFER_CONFIG_URL           (público: URL raw del Gist)
+#   6. El token de GitHub para publicar NO va en el build: cada administrador
+#      lo introduce en el Panel de administración y se guarda cifrado con el
+#      llavero del sistema (DPAPI). Así nunca viaja dentro del instalador.
+#   7. Listo: cada tag "v*" genera un instalador FIRMADO en Releases.
 # ---------------------------------------------------------------------------
 
 on:
@@ -45,15 +47,13 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
-      - name: Inyectar configuración de la nube (desde secretos)
+      - name: Inyectar configuración pública de la nube (desde secretos)
         shell: bash
         env:
-          KAFER_CONFIG_TOKEN: ${{ secrets.KAFER_CONFIG_TOKEN }}
           KAFER_CONFIG_GIST_ID: ${{ secrets.KAFER_CONFIG_GIST_ID }}
           KAFER_CONFIG_URL: ${{ secrets.KAFER_CONFIG_URL }}
         run: |
           cat > .env.local <<EOF
-          NEXT_PUBLIC_KAFER_CONFIG_TOKEN=${KAFER_CONFIG_TOKEN}
           NEXT_PUBLIC_KAFER_CONFIG_GIST_ID=${KAFER_CONFIG_GIST_ID}
           NEXT_PUBLIC_KAFER_CONFIG_URL=${KAFER_CONFIG_URL}
           EOF
@@ -74,7 +74,7 @@ jobs:
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: kaferprojects_launcher
+          project-slug: KaferProjects_Launcher
           signing-policy-slug: release-signing
           github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
           wait-for-completion: true
