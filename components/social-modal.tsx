@@ -38,7 +38,6 @@ import {
   statusLabel,
 } from '@/lib/social-store'
 import { prepareImage } from '@/lib/media'
-import { notifyIncomingMessage } from '@/lib/notifications'
 import { useClosing } from '@/lib/use-closing'
 
 type ChatModalProps = {
@@ -170,12 +169,6 @@ export function ChatModal({
         const next = { ...current, [friend!.id]: [...(current[friend!.id] || []), message] }
         saveMessages(next)
         return next
-      })
-      notifyIncomingMessage({
-        title: friend.group ? `${author} en ${friend.gamertag}` : `${author} te ha escrito`,
-        body: detail.text || 'Te ha enviado una imagen',
-        gamertag: author,
-        friendId: friend.id,
       })
     }
     window.addEventListener('eko:social:incoming', onIncoming)
