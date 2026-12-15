@@ -187,11 +187,8 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
         if (localSkin) candidates.push(localSkin)
         if (skinTextureUrl) candidates.push(skinTextureUrl)
         if (relaySkin) candidates.push(relaySkin)
-        if (xuid) candidates.push(`https://mc-api.io/skin/${xuid}`)
-        if (gamertag) {
-          candidates.push(`https://mc-heads.net/skin/${encodeURIComponent(gamertag)}`)
-          candidates.push(`https://mc-api.io/skin/${encodeURIComponent(gamertag)}/BEDROCK`)
-        }
+        if (storedSkin) candidates.push(storedSkin)
+        if (gamertag) candidates.push(`https://mc-heads.net/skin/${encodeURIComponent(gamertag)}`)
       }
 
       // Una textura que cargó pero el WebView no pudo recortar (canvas
@@ -220,10 +217,10 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
         return
       }
       // Fallback: avatar renderizado como cara frontal (relay primero).
-      const directAvatar = xuid
-        ? `https://mc-api.io/render/FACE/${xuid}?size=128&t=${CACHE_BUST}`
-        : gamertag
-          ? `https://mc-heads.net/avatar/${encodeURIComponent(gamertag)}/128?t=${CACHE_BUST}`
+      const directAvatar = gamertag
+        ? `https://mc-api.io/render/HEAD/${encodeURIComponent(gamertag)}/BEDROCK?size=128&t=${CACHE_BUST}`
+        : xuid
+          ? `https://mc-api.io/render/HEAD/${encodeURIComponent(xuid)}?size=128&t=${CACHE_BUST}`
           : 'https://mc-heads.net/avatar/Steve/128'
       const avatar = relayAvatarUrl(gamertag, xuid) || directAvatar
       if (active) setAvatarUrl(avatar)
