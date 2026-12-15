@@ -11,3 +11,11 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 ## Versión: fija en 1.0.3
 
 La versión se queda **siempre en 1.0.3** (`package.json` y `android-app/package.json`). No subirla nunca (ni 1.0.4, ni 1.0.5, ni nada). Todo cambio se entrega sobre 1.0.3 y los artefactos se regeneran con esos mismos nombres: `dist/KaferProjects-Android-1.0.3.apk` y `dist/KaferProjects-Setup-1.0.3.exe`.
+
+<!-- BEGIN:nextjs-agent-upgrade -->
+
+## Next.js upgrade reminders
+
+Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
+
+<!-- END:nextjs-agent-upgrade -->
