@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { isAndroidPlatform, subscribeToPlatform } from '@/lib/android-bridge'
 import { relayAvatarUrl, relaySkinUrl } from '@/lib/relay'
+import { getSkinOverride } from '@/lib/skin-upload'
 
 type SkinFaceProps = {
   gamertag?: string
@@ -173,6 +174,9 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
       // textura local de Minecraft.
       const candidates: string[] = []
       if (preferGamertag) {
+        // 0) la skin que el usuario eligió a mano en Ajustes > Cuenta.
+        const override = getSkinOverride(gamertag, xuid)
+        if (override) candidates.push(override)
         // 1) la textura que publicó el PC de esta cuenta en su perfil,
         // 2) la textura guardada para ese gamertag en el relay con `stored=1`
         //    (sin el flag, el relay completa con la skin de mc-heads: para un
@@ -243,13 +247,14 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
 
   // Textura sin recortar (el canvas falló): cada cara se recorta con
   // `background-position` sobre la propia textura. Funciona en cualquier
-  // WebView y mantiene la skin real en la cabeza 3D.
+  // WebView y mantiene la skin real en la cabeza 3D. Se pintan DOS capas: la
+  // base y la exterior (gorro/capa, +32px en X), como hace el recorte en canvas.
   if (!faces && textureUrl) {
     const sprite = (x: number, y: number) => ({
-      backgroundImage: `url(${textureUrl})`,
-      backgroundSize: '800% 800%',
-      backgroundRepeat: 'no-repeat',
-      backgroundPosition: `${(x / 56) * 100}% ${(y / 56) * 100}%`,
+      backgroundImage: `url(${textureUrl}), url(${textureUrl})`,
+      backgroundSize: '800% 800%, 800% 800%',
+      backgroundRepeat: 'no-repeat, no-repeat',
+      backgroundPosition: `${((x + 32) / 56) * 100}% ${(y / 56) * 100}%, ${(x / 56) * 100}% ${(y / 56) * 100}%`,
       imageRendering: 'pixelated' as const,
     })
     return (
@@ -270,25 +275,32 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
     )
   }
 
-  // Si no se pudo extraer la textura, se muestra el avatar como imagen plana:
-  // un <img> se ve en cualquier WebView aunque el canvas/CORS falle.
+  // Si no se pudo extraer la textura, se muestra el avatar dentro del cubo 3D:
+  // un <img> se ve en cualquier WebView aunque el canvas/CORS falle, y al
+  // mantener el ratón encima gira igual que la cabeza con skin.
   if (!faces && avatarUrl && !avatarFailed) {
     const fallback = gamertag
       ? `https://mc-heads.net/avatar/${encodeURIComponent(gamertag)}/128?t=${CACHE_BUST}`
       : ''
     return (
-      <img
-        src={avatarUrl}
-        alt={alt || `Skin de ${gamertag || 'jugador'}`}
-        width={size}
-        height={size}
-        className={className}
-        style={{ width: size, height: size, objectFit: 'cover', imageRendering: 'pixelated', display: 'block' }}
-        onError={() => {
-          if (fallback && avatarUrl !== fallback) setAvatarUrl(fallback)
-          else setAvatarFailed(true)
-        }}
-      />
+      <div
+        className={`skin-head-3d skin-head-flat ${className || ''}`}
+        style={{ width: size, height: size, ['--head-depth' as string]: `${depth}px` }}
+        title={alt || `Skin de ${gamertag || 'jugador'}`}
+      >
+        <div className="skin-head-cube">
+          <img
+            src={avatarUrl}
+            alt={alt || `Skin de ${gamertag || 'jugador'}`}
+            className="skin-head-face skin-head-front"
+            style={{ width: '100%', height: '100%', objectFit: 'cover', imageRendering: 'pixelated', display: 'block' }}
+            onError={() => {
+              if (fallback && avatarUrl !== fallback) setAvatarUrl(fallback)
+              else setAvatarFailed(true)
+            }}
+          />
+        </div>
+      </div>
     )
   }
 
@@ -296,14 +308,20 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
   // una cabeza de Steve para que la skin siempre se vea como cabeza.
   if (isAndroid && !faces) {
     return (
-      <img
-        src="https://mc-heads.net/avatar/Steve/128"
-        alt={alt || `Skin de ${gamertag || 'jugador'}`}
-        width={size}
-        height={size}
-        className={className}
-        style={{ width: size, height: size, objectFit: 'cover', imageRendering: 'pixelated', display: 'block' }}
-      />
+      <div
+        className={`skin-head-3d skin-head-flat ${className || ''}`}
+        style={{ width: size, height: size, ['--head-depth' as string]: `${depth}px` }}
+        title={alt || `Skin de ${gamertag || 'jugador'}`}
+      >
+        <div className="skin-head-cube">
+          <img
+            src="https://mc-heads.net/avatar/Steve/128"
+            alt={alt || `Skin de ${gamertag || 'jugador'}`}
+            className="skin-head-face skin-head-front"
+            style={{ width: '100%', height: '100%', objectFit: 'cover', imageRendering: 'pixelated', display: 'block' }}
+          />
+        </div>
+      </div>
     )
   }
 
