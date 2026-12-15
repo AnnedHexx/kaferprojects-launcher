@@ -28,6 +28,14 @@ import { revealAccountPassword, confirmAndRememberPassword } from '@/lib/account
 import { SkinFace } from '@/components/skin-face'
 import { useClosing } from '@/lib/use-closing'
 import { isAndroidPlatform, subscribeToPlatform } from '@/lib/android-bridge'
+import { fitImageCover } from '@/lib/image-fit'
+import {
+  clearSkinOverride,
+  hasSkinOverride,
+  normalizeSkinPng,
+  setSkinOverride,
+  uploadSkinToRelay,
+} from '@/lib/skin-upload'
 
 type TabId =
   | 'general'
@@ -310,19 +318,71 @@ export function SettingsModal({
     setDraft({ ...defaultSettings })
   }
 
-  function handleBackgroundFile(event: React.ChangeEvent<HTMLInputElement>) {
+  async function handleBackgroundFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
+    event.target.value = ''
     if (!file) return
     if (!file.type.startsWith('image/')) {
       setAssetError('El fondo debe ser una imagen PNG, JPG o WEBP.')
       return
     }
     const reader = new FileReader()
-    reader.onload = () => {
+    reader.onload = async () => {
       setAssetError('')
-      set('backgroundImage', String(reader.result || ''))
+      try {
+        // Se recorta al tamaño del área para que LLenE el fondo sin deformarse.
+        const fitted = await fitImageCover(String(reader.result || ''))
+        set('backgroundImage', fitted || String(reader.result || ''))
+      } catch {
+        set('backgroundImage', String(reader.result || ''))
+      }
     }
     reader.readAsDataURL(file)
+  }
+
+  // --- Skin elegida a mano (solo Android) ---
+  const [skinRefresh, setSkinRefresh] = useState(0)
+  const [skinOverrideOn, setSkinOverrideOn] = useState(false)
+  const [skinStatus, setSkinStatus] = useState('')
+
+  useEffect(() => {
+    setSkinOverrideOn(hasSkinOverride(profile?.gamertag, profile?.xuid))
+  }, [profile?.gamertag, profile?.xuid])
+
+  async function handleSkinFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    const gamertag = profile?.gamertag
+    const xuid = profile?.xuid
+    if (!gamertag && !xuid) {
+      setAssetError('Inicia sesión para elegir una skin.')
+      return
+    }
+    try {
+      const skin = await normalizeSkinPng(file)
+      setAssetError('')
+      // Primero en el dispositivo (se ve al instante), luego en la nube.
+      setSkinOverride(skin, gamertag, xuid)
+      setSkinOverrideOn(true)
+      setSkinRefresh((value) => value + 1)
+      setSkinStatus('Skin aplicada en este dispositivo.')
+      try {
+        await uploadSkinToRelay(gamertag, xuid, skin)
+        setSkinStatus('Skin guardada en la nube: se verá en todos tus dispositivos.')
+      } catch {
+        setSkinStatus('Skin aplicada en este dispositivo. La nube no respondió; se sincronizará al volver a intentarlo.')
+      }
+    } catch {
+      setAssetError('No se pudo leer la imagen. Usa un PNG de skin (64×64 px).')
+    }
+  }
+
+  function handleClearSkin() {
+    clearSkinOverride(profile?.gamertag, profile?.xuid)
+    setSkinOverrideOn(false)
+    setSkinRefresh((value) => value + 1)
+    setSkinStatus('')
   }
 
   async function checkUpdates() {
@@ -428,6 +488,35 @@ export function SettingsModal({
                       </Row>
                     </>
                   )}
+                  <Row
+                    title="Fondo del launcher"
+                    description="Elige una imagen de fondo. Se ajusta automáticamente para llenar toda la pantalla."
+                  >
+                    <div className="background-actions">
+                      <label className="settings-file-btn">
+                        Elegir imagen
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={handleBackgroundFile}
+                          aria-label="Elegir imagen de fondo"
+                        />
+                      </label>
+                      {draft.backgroundImage && (
+                        <button
+                          type="button"
+                          className="ghost-button"
+                          onClick={() => set('backgroundImage', '')}
+                        >
+                          <Trash2 /> Quitar
+                        </button>
+                      )}
+                    </div>
+                  </Row>
+                  <p className="settings-note">
+                    Recomendado: usa una imagen con el mismo tamaño/resolución que el fondo actual (1920×1080) para evitar errores de
+                    recorte o bandas vacías. Se adapta sola, pero así se ve exactamente como en el archivo original.
+                  </p>
                   {servers && servers.length > 0 && (
                     <p className="settings-note">
                       No hay una instancia predeterminada: al abrir KaferProjects Launcher no se selecciona ninguna. Elige una desde
@@ -578,6 +667,7 @@ export function SettingsModal({
                       xuid={profile?.xuid}
                       localSkin={localSkin}
                       skinTextureUrl={skinTextureUrl}
+                      refreshKey={skinRefresh}
                       size={64}
                     />
                     <div>
@@ -596,12 +686,34 @@ export function SettingsModal({
                     )}
                   </div>
                   {isAndroid && (
-                    <Row
-                      title="Skin de Minecraft"
-                      description="Tu cabeza se registra por tu nombre de usuario. Si tu skin no está actualizada, entra a cualquier servidor Java con el plugin GeyserMC (Crossplay)."
-                    >
-                      <span />
-                    </Row>
+                    <>
+                      <Row
+                        title="Elegir skin"
+                        description="Sube el PNG de la skin que quieras (64×64) y se usará en tu cabeza en lugar de la skin de la cuenta."
+                      >
+                        <div className="background-actions">
+                          <label className="settings-file-btn">
+                            {skinOverrideOn ? 'Cambiar skin' : 'Elegir skin'}
+                            <input
+                              type="file"
+                              accept="image/png,image/*"
+                              onChange={handleSkinFile}
+                              aria-label="Elegir skin de Minecraft"
+                            />
+                          </label>
+                          {skinOverrideOn && (
+                            <button type="button" className="btn-ghost" onClick={handleClearSkin}>
+                              <Trash2 /> Quitar
+                            </button>
+                          )}
+                        </div>
+                      </Row>
+                      {skinStatus && <p className="settings-note">{skinStatus}</p>}
+                      <p className="settings-note">
+                        Recomendado: PNG de skin de 64×64 px. Las skins de 64×32 (clásicas) se convierten solas. La skin se guarda en
+                        la nube para la cuenta {profile?.gamertag || 'actual'}.
+                      </p>
+                    </>
                   )}
                   <Row title="Cerrar sesión" description="Cierra la sesión actual y vuelve a la pantalla de acceso.">
                     <button
