@@ -64,6 +64,7 @@ import {
   fetchFreshConfig,
   fetchStaffConfig,
   isRemoteSyncEnabled,
+  isStaleStaffSnapshot,
   mergeInstanceLists,
 } from '@/lib/remote-config'
 import { isCloudWritable, isRelayEnabled, relayPost } from '@/lib/relay'
@@ -987,6 +988,9 @@ export default function Page() {
       try {
         const staff = await fetchStaffConfig()
         if (cancelled || !staff) return
+        // Una respuesta pedida justo antes de publicar un cambio no puede
+        // deshacerlo: traería la lista anterior y el admin "desaparecería".
+        if (isStaleStaffSnapshot(staff.updatedAt)) return
         const signature = JSON.stringify([staff.admins, staff.bans])
         if (signature === staffSignatureRef.current) return
         staffSignatureRef.current = signature
