@@ -137,7 +137,7 @@ export function ProfileModal({
               xuid={own ? xuid : undefined}
               localSkin={own ? localSkin : null}
               skinTextureUrl={own ? skinTextureUrl : undefined}
-              size={104}
+              size={88}
               alt={`Skin de ${gamertag}`}
             />
           </div>
