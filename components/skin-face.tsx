@@ -65,6 +65,14 @@ function extractHeadFaces(source: string): Promise<FaceExtraction> {
     img.onload = () => {
       try {
         const w = img.width
+        const h = img.height
+        // Solo una hoja de skin real (64×64 o 64×32) sirve para recortar caras.
+        // Una imagen de avatar/render (128×128, 512×512…) daría recortes de
+        // basura: se ignora para que se pinte el avatar en su lugar.
+        if (w !== 64 || (h !== 64 && h !== 32)) {
+          finish({ faces: null, loaded: false })
+          return
+        }
         const unit = Math.round(w / 64) || 1
         const crop = (x: number, y: number) => {
           const canvas = document.createElement('canvas')
@@ -126,6 +134,54 @@ async function textureSource(source: string): Promise<string | null> {
     } catch {}
   }
   return source
+}
+
+/**
+ * Cubo 3D cuando solo hay un avatar (sin hoja de skin recortable): las 6
+ * caras se pintan con la misma imagen para que la cabeza no quede hueca ni
+ * sin textura al girar. La delantera usa <img> para poder detectar errores
+ * de carga y caer al avatar de respaldo.
+ */
+function AvatarCube({
+  src,
+  alt,
+  title,
+  size,
+  depth,
+  className,
+  onError,
+}: {
+  src: string
+  alt: string
+  title: string
+  size: number
+  depth: number
+  className?: string
+  onError?: () => void
+}) {
+  const side = { backgroundImage: `url(${src})` }
+  return (
+    <div
+      className={`skin-head-3d skin-head-flat ${className || ''}`}
+      style={{ width: size, height: size, ['--head-depth' as string]: `${depth}px` }}
+      title={title}
+    >
+      <div className="skin-head-cube">
+        <img
+          src={src}
+          alt={alt}
+          className="skin-head-face skin-head-front"
+          style={{ width: '100%', height: '100%', objectFit: 'cover', imageRendering: 'pixelated', display: 'block' }}
+          onError={onError}
+        />
+        <div className="skin-head-face skin-head-back" style={side} />
+        <div className="skin-head-face skin-head-left" style={side} />
+        <div className="skin-head-face skin-head-right" style={side} />
+        <div className="skin-head-face skin-head-top" style={side} />
+        <div className="skin-head-face skin-head-bottom" style={side} />
+      </div>
+    </div>
+  )
 }
 
 export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48, className, alt, refreshKey }: SkinFaceProps) {
@@ -277,30 +333,25 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
 
   // Si no se pudo extraer la textura, se muestra el avatar dentro del cubo 3D:
   // un <img> se ve en cualquier WebView aunque el canvas/CORS falle, y al
-  // mantener el ratón encima gira igual que la cabeza con skin.
+  // mantener el ratón encima gira igual que la cabeza con skin. Las 6 caras se
+  // pintan con la misma imagen para que la cabeza no quede hueca al girar.
   if (!faces && avatarUrl && !avatarFailed) {
     const fallback = gamertag
       ? `https://mc-heads.net/avatar/${encodeURIComponent(gamertag)}/128?t=${CACHE_BUST}`
       : ''
     return (
-      <div
-        className={`skin-head-3d skin-head-flat ${className || ''}`}
-        style={{ width: size, height: size, ['--head-depth' as string]: `${depth}px` }}
+      <AvatarCube
+        src={avatarUrl}
+        alt={alt || `Skin de ${gamertag || 'jugador'}`}
         title={alt || `Skin de ${gamertag || 'jugador'}`}
-      >
-        <div className="skin-head-cube">
-          <img
-            src={avatarUrl}
-            alt={alt || `Skin de ${gamertag || 'jugador'}`}
-            className="skin-head-face skin-head-front"
-            style={{ width: '100%', height: '100%', objectFit: 'cover', imageRendering: 'pixelated', display: 'block' }}
-            onError={() => {
-              if (fallback && avatarUrl !== fallback) setAvatarUrl(fallback)
-              else setAvatarFailed(true)
-            }}
-          />
-        </div>
-      </div>
+        size={size}
+        depth={depth}
+        className={className}
+        onError={() => {
+          if (fallback && avatarUrl !== fallback) setAvatarUrl(fallback)
+          else setAvatarFailed(true)
+        }}
+      />
     )
   }
 
@@ -308,20 +359,14 @@ export function SkinFace({ gamertag, xuid, localSkin, skinTextureUrl, size = 48,
   // una cabeza de Steve para que la skin siempre se vea como cabeza.
   if (isAndroid && !faces) {
     return (
-      <div
-        className={`skin-head-3d skin-head-flat ${className || ''}`}
-        style={{ width: size, height: size, ['--head-depth' as string]: `${depth}px` }}
+      <AvatarCube
+        src="https://mc-heads.net/avatar/Steve/128"
+        alt={alt || `Skin de ${gamertag || 'jugador'}`}
         title={alt || `Skin de ${gamertag || 'jugador'}`}
-      >
-        <div className="skin-head-cube">
-          <img
-            src="https://mc-heads.net/avatar/Steve/128"
-            alt={alt || `Skin de ${gamertag || 'jugador'}`}
-            className="skin-head-face skin-head-front"
-            style={{ width: '100%', height: '100%', objectFit: 'cover', imageRendering: 'pixelated', display: 'block' }}
-          />
-        </div>
-      </div>
+        size={size}
+        depth={depth}
+        className={className}
+      />
     )
   }
 
