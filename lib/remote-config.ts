@@ -502,35 +502,47 @@ export async function verifyRemoteAccess(): Promise<{ ok: boolean; error?: strin
 /**
  * Publica la lista de staff (admins y baneos) desde el Panel de administración.
  *
- * Con token de GitHub se escribe directo en el Gist; sin token (el caso normal)
- * se usa el relay, que guarda el token en el servidor. Antes, sin token el
- * cambio se quedaba solo en este equipo y el sondeo de 3 s lo borraba, así que
- * añadir o quitar un admin no se aplicaba en ningún sitio.
+ * Siempre pasa por el relay: allí el staff vive en su propio archivo (unos
+ * pocos bytes), así que leer, validar y responder es inmediato. Antes el relay
+ * re-leía y devolvía el documento completo (más de 20 MB por los banners de las
+ * instancias): el panel no llegaba a procesarlo y terminaba mostrando "no se
+ * pudo publicar el cambio en la nube", mientras que quitar un admin sí parecía
+ * funcionar porque el cambio local ya se había pintado.
+ *
+ * Devuelve SOLO el trozo de staff actualizado: quien llama lo fusiona con su
+ * copia local en lugar de sustituir el documento entero.
  */
 export async function applyStaffChange(
   actor: string,
   admins: string[],
   bans: AdminConfig['bans'],
-): Promise<AdminConfig | null> {
-  await ensureRemoteTokenLoaded()
-  if (isRemoteWriteEnabled()) {
-    return applyRemoteChange((doc) => ({ ...doc, admins, bans }))
-  }
+): Promise<StaffSnapshot | null> {
   const base = relayBaseUrl()
   if (!base) return null
-  const res = await fetch(`${base}/v1/staff`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ actor, admins, bans }),
-    cache: 'no-store',
-  })
-  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; config?: unknown; error?: string }
-  if (!res.ok || data?.ok !== true) {
-    throw new Error(data?.error || `http-${res.status}`)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 30_000)
+  try {
+    const res = await fetch(`${base}/v1/staff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ actor, admins, bans }),
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean
+      admins?: unknown
+      bans?: unknown
+      error?: string
+    }
+    if (!res.ok || data?.ok !== true) {
+      throw new Error(data?.error || `http-${res.status}`)
+    }
+    const clean = normalizeConfig({ admins: data.admins, bans: data.bans })
+    return { admins: clean.admins, bans: clean.bans }
+  } finally {
+    clearTimeout(timer)
   }
-  const config = data.config ? normalizeConfig(data.config) : null
-  // El relay no devuelve el estado "sin cambios" con el documento: se relee.
-  return config ?? (await fetchFreshConfig().catch(() => null))
 }
 
 export function applyRemoteChange(mutate: (doc: AdminConfig) => AdminConfig): Promise<AdminConfig> {
@@ -574,7 +586,7 @@ function saveCachedConfigSafe(config: AdminConfig) {
 }
 
 /** Texto plano del Gist sin caché (evita el truncado de 1 MB de la API). */
-async function fetchRawText(url: string, timeoutMs = 8000): Promise<string> {
+async function fetchRawText(url: string, timeoutMs = 30_000): Promise<string> {
   if (!url) throw new Error('El Gist no expone una URL de lectura.')
   const target = url.includes('?') ? `${url}&t=${Date.now()}` : `${url}?t=${Date.now()}`
   const controller = new AbortController()
@@ -588,7 +600,10 @@ async function fetchRawText(url: string, timeoutMs = 8000): Promise<string> {
   }
 }
 
-export async function fetchConfig(url: string, timeoutMs = 6000): Promise<AdminConfig> {
+// El documento pesa más de 20 MB con los banners de las instancias: con 6 s el
+// móvil se quedaba corto y la nube "dejaba de responder" en operaciones que
+// sí tenían red.
+export async function fetchConfig(url: string, timeoutMs = 30_000): Promise<AdminConfig> {
   const target = url.includes('?') ? `${url}&t=${Date.now()}` : `${url}?t=${Date.now()}`
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -612,16 +627,24 @@ async function github(path: string, token: string, init: RequestInit = {}) {
     ...(init.headers as Record<string, string> | undefined),
   }
   if (token) headers.Authorization = `Bearer ${token}`
-  const res = await fetch(`https://api.github.com${path}`, { ...init, headers })
-  if (!res.ok) {
-    let detail = ''
-    try {
-      const body = (await res.json()) as { message?: string }
-      detail = body?.message || ''
-    } catch {}
-    throw new Error(`GitHub ${res.status}${detail ? `: ${detail}` : ''}`)
+  // Sin tiempo máximo, una petición colgada dejaba el panel en «Guardando…»
+  // para siempre: el documento pesa más de 20 MB y subirlo puede tardar.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 90_000)
+  try {
+    const res = await fetch(`https://api.github.com${path}`, { ...init, headers, signal: controller.signal })
+    if (!res.ok) {
+      let detail = ''
+      try {
+        const body = (await res.json()) as { message?: string }
+        detail = body?.message || ''
+      } catch {}
+      throw new Error(`GitHub ${res.status}${detail ? `: ${detail}` : ''}`)
+    }
+    return await res.json()
+  } finally {
+    clearTimeout(timer)
   }
-  return res.json()
 }
 
 export async function readConfigFromGist(gistId: string, token: string): Promise<AdminConfig> {
