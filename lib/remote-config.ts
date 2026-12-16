@@ -426,7 +426,27 @@ export async function fetchFreshConfig(): Promise<AdminConfig | null> {
   return fetchConfig(settings.url)
 }
 
-export type StaffSnapshot = { admins: string[]; bans: AdminConfig['bans'] }
+export type StaffSnapshot = { admins: string[]; bans: AdminConfig['bans']; updatedAt?: string }
+
+/**
+ * Último cambio de staff publicado por ESTE launcher.
+ *
+ * El sondeo puede tener una petición en vuelo hecha justo antes de la
+ * escritura: su respuesta llega después y traería la lista anterior, de modo
+ * que el administrador recién añadido "desaparecía" y volvía a aparecer en el
+ * siguiente turno. Mientras la nube no lo diga más nuevo, se ignora.
+ */
+let lastStaffWrite: { at: number; updatedAt: string } | null = null
+
+/** Margen para descartar respuestas atrasadas de este launcher. */
+const STAFF_WRITE_GRACE_MS = 5 * 60_000
+
+/** ¿Es una lectura anterior al último cambio que acabamos de publicar? */
+export function isStaleStaffSnapshot(updatedAt?: string): boolean {
+  if (!lastStaffWrite || !updatedAt) return false
+  if (Date.now() - lastStaffWrite.at > STAFF_WRITE_GRACE_MS) return false
+  return updatedAt <= lastStaffWrite.updatedAt
+}
 
 /**
  * Lee SOLO el staff (admins y baneos) por el endpoint ligero del relay.
@@ -448,10 +468,10 @@ export async function fetchStaffConfig(timeoutMs = 8000): Promise<StaffSnapshot 
       headers: { Accept: 'application/json' },
     })
     if (!res.ok) return null
-    const data = (await res.json()) as { ok?: boolean; admins?: unknown; bans?: unknown }
+    const data = (await res.json()) as { ok?: boolean; admins?: unknown; bans?: unknown; updatedAt?: unknown }
     if (data?.ok !== true) return null
     const clean = normalizeConfig({ admins: data.admins, bans: data.bans })
-    return { admins: clean.admins, bans: clean.bans }
+    return { admins: clean.admins, bans: clean.bans, updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined }
   } catch {
     return null
   } finally {
@@ -533,13 +553,18 @@ export async function applyStaffChange(
       ok?: boolean
       admins?: unknown
       bans?: unknown
+      updatedAt?: unknown
       error?: string
     }
     if (!res.ok || data?.ok !== true) {
       throw new Error(data?.error || `http-${res.status}`)
     }
     const clean = normalizeConfig({ admins: data.admins, bans: data.bans })
-    return { admins: clean.admins, bans: clean.bans }
+    const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString()
+    // Se anota qué se publicó para que una lectura anterior (aún en vuelo no
+    // pueda pisarlo en el sondeo siguiente.
+    lastStaffWrite = { at: Date.now(), updatedAt }
+    return { admins: clean.admins, bans: clean.bans, updatedAt }
   } finally {
     clearTimeout(timer)
   }
