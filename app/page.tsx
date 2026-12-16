@@ -1659,13 +1659,6 @@ export default function Page() {
       data-theme={view.theme}
       data-animations={view.animations && !view.reducedAnimations && !view.liteMode ? 'on' : 'off'}
     >
-      {view.backgroundImage && (
-        <div
-          className="launcher-video"
-          style={{ backgroundImage: `url(${view.backgroundImage})` }}
-          aria-hidden="true"
-        />
-      )}
       {server?.background && (
         <div className="server-bg" style={{ backgroundImage: `url(${server.background})` }} aria-hidden="true" />
       )}
