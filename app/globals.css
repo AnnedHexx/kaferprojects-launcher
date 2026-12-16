@@ -160,6 +160,18 @@ html[data-theme='midnight'] .access-glow { background:radial-gradient(circle at 
 .loading-screen.is-filled .loading-logo-fill { filter:drop-shadow(0 0 28px rgba(186,120,255,.95)); }
 .loading-screen.is-filled .loading-logo-glow { animation:loading-sheen 1.2s ease-out .1s both; }
 .loading-screen.is-exiting { animation:loading-screen-out .32s ease forwards; }
+/* --- Aviso de baneo (se pinta antes de reiniciar el launcher) --- */
+.banned-screen { position:relative; min-height:100vh; display:grid; place-items:center; padding:24px; background:#050408; color:#e9dcff; }
+.banned-screen::before { content:''; position:absolute; inset:0; background:radial-gradient(circle at center,rgba(192,58,58,.2),transparent 46%); }
+.banned-card { position:relative; width:min(460px,100%); padding:34px 30px; text-align:center; border:1px solid rgba(255,255,255,.16); border-radius:16px; background:rgba(10,8,16,.96); box-shadow:0 24px 70px rgba(0,0,0,.6); }
+.banned-icon { display:grid; place-items:center; width:64px; height:64px; margin:0 auto 16px; border-radius:50%; background:rgba(229,72,77,.16); border:2px solid rgba(229,72,77,.6); color:#ff8b8f; }
+.banned-icon svg { width:30px; height:30px; }
+.banned-card h1 { margin:0 0 14px; font-size:26px; }
+.banned-reason { margin:0 0 8px; font-size:15px; line-height:1.5; color:rgba(233,220,255,.92); }
+.banned-reason strong { color:#ffb3b5; }
+.banned-when { margin:0 0 14px; font-size:12px; color:rgba(233,220,255,.55); }
+.banned-hint { margin:0 0 22px; font-size:13px; line-height:1.6; color:rgba(233,220,255,.62); }
+.banned-card .btn-primary { width:100%; }
 @keyframes loading-fill { from { clip-path:inset(100% 0 0 0); } to { clip-path:inset(0 0 0 0); } }
 @keyframes loading-bar-fill { from { transform:scaleX(0); } to { transform:scaleX(1); } }
 @keyframes loading-hollow { 0%,100% { opacity:.55; } 50% { opacity:.85; } }
@@ -1098,8 +1110,31 @@ img, video { -webkit-user-drag: none; }
 .profile-banner { position: relative; height: 168px; background-size: cover; background-position: center; }
 .profile-banner-fade { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(10,8,16,0) 35%, rgba(10,8,16,.96)); }
 .profile-top { display: flex; align-items: flex-end; gap: 16px; margin-top: -54px; padding: 0 26px; position: relative; }
-.profile-face { flex: none; display: grid; place-items: center; width: 116px; height: 116px; overflow: hidden; border: 3px solid rgba(255,255,255,.9); border-radius: 20px; background: #0b0810; box-shadow: 0 12px 28px rgba(0,0,0,.45); }
+.profile-face { flex: none; display: grid; place-items: center; width: 120px; height: 120px; overflow: hidden; border: 3px solid rgba(255,255,255,.9); border-radius: 20px; background: #0b0810; box-shadow: 0 12px 28px rgba(0,0,0,.45); }
 .profile-face img { width: 100%; height: 100%; object-fit: cover; }
+/* Cerrar perfil: botón visible en la esquina superior derecha de la ventana
+   (el de por defecto era casi invisible sobre el banner del perfil). */
+.profile-modal .modal-close {
+  position: absolute !important;
+  top: 10px;
+  right: 10px;
+  z-index: 5 !important;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 2px solid rgba(255,255,255,.4) !important;
+  border-radius: 10px;
+  background: rgba(10,8,16,.78) !important;
+  color: #fff !important;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0,0,0,.45);
+}
+.profile-modal .modal-close svg { width: 18px; height: 18px; }
+.profile-modal .modal-close:hover { background: var(--kp-bad, #e5484d) !important; border-color: var(--kp-bad, #e5484d) !important; color: #fff !important; }
 .profile-identity { min-width: 0; flex: 1; padding-bottom: 12px; }
 .profile-name-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
 .profile-name-row h1 { margin: 0; overflow-wrap: anywhere; font-size: 25px; line-height: 1.1; }
