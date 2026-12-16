@@ -4,7 +4,7 @@ import { isAndroidPlatform, subscribeToPlatform } from '@/lib/android-bridge'
 import { trackJoin, trackLogin } from '@/lib/telemetry'
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
-import { ArrowDown, ArrowUp, Download, Gamepad2, Pin, Play, Plus, Settings, Shield, Users, Wand2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Ban, Download, Gamepad2, Pin, Play, Plus, Settings, Shield, Users, Wand2, X } from 'lucide-react'
 import { AccessScreen, AuthProfile } from '@/components/access'
 import { AdminPanel } from '@/components/admin-panel'
 import { ProfileModal } from '@/components/profile-modal'
@@ -33,6 +33,7 @@ import {
   loadCachedConfig,
   saveCachedConfig,
   type AdminConfig,
+  type BanEntry,
 } from '@/lib/admin-config'
 import { loadFriends } from '@/lib/social-store'
 import { ensureJoinedAt, getProfile, mergeCloudProfiles, saveProfile } from '@/lib/profiles'
@@ -191,6 +192,38 @@ function pendingPublicInstances(local: CustomServer[], cloud: CustomServer[]): C
     // Misma fecha: solo se sube si el contenido difiere de verdad.
     return instanceSignature(entry) !== instanceSignature(remote)
   })
+}
+
+// Aviso de baneo. Se pinta ANTES de reiniciar el launcher para que el usuario
+// llegue a leer el motivo: antes el launcher se quedaba en la pantalla de
+// carga sin decir nada y parecía que se había roto.
+function BannedScreen({ ban, onRestart }: { ban: BanEntry; onRestart: () => void }) {
+  const reason = String(ban.reason || '').trim() || 'Sin motivo indicado'
+  const parsed = ban.at ? new Date(ban.at) : null
+  const when =
+    parsed && !Number.isNaN(parsed.getTime())
+      ? parsed.toLocaleString('es-ES', { dateStyle: 'long', timeStyle: 'short' })
+      : ''
+  return (
+    <main className="banned-screen" role="alert" aria-label="Cuenta baneada">
+      <div className="banned-card">
+        <span className="banned-icon" aria-hidden="true">
+          <Ban />
+        </span>
+        <h1>Has sido baneado</h1>
+        <p className="banned-reason">
+          Has sido baneado por: <strong>{reason}</strong>
+        </p>
+        {when && <p className="banned-when">Baneado el {when}</p>}
+        <p className="banned-hint">
+          Tu acceso al launcher está bloqueado. Si crees que es un error, habla con un administrador.
+        </p>
+        <button type="button" className="btn-primary" onClick={onRestart}>
+          Reiniciar launcher
+        </button>
+      </div>
+    </main>
+  )
 }
 
 // Pantalla de arranque: el logo aparece hueco, se rellena como una barra y, al
@@ -942,12 +975,12 @@ export default function Page() {
 
   useEffect(() => installUiSounds(), [])
 
-  // Sincronización en vivo. El staff (admins y baneos) se sondea cada 3 s con
+  // Sincronización en vivo. El staff (admins y baneos) se sondea cada 2 s con
   // `/v1/staff`, un JSON de unos pocos bytes: antes se pedía el documento
-  // completo (más de 10 MB por los banners de las instancias) y en el móvil la
+  // completo (más de 20 MB por los banners de las instancias) y en el móvil la
   // lectura se cortaba por tiempo, así que añadir o quitar un admin no se
-  // aplicaba nunca. El documento completo se relee cada 30 s para las
-  // instancias y los perfiles.
+  // aplicaba nunca en la otra cuenta. El documento completo se relee cada 30 s
+  // para las instancias y los perfiles.
   useEffect(() => {
     let cancelled = false
     async function syncStaff() {
@@ -996,7 +1029,7 @@ export default function Page() {
     }
     void syncStaff()
     void syncFull()
-    const staffTimer = window.setInterval(syncStaff, 3000)
+    const staffTimer = window.setInterval(syncStaff, 2000)
     const fullTimer = window.setInterval(syncFull, 30000)
     // Al volver a la app (móvil o PC) se relee en el acto: un cambio de staff
     // hecho mientras estaba en segundo plano se aplica sin esperar el turno.
@@ -1649,7 +1682,15 @@ export default function Page() {
     setProfileGamertag(tag)
   }
 
-  if (ban) return <LoadingScreen duration={bootDuration} />
+  /** Tras el aviso de baneo, se cierra la sesión y se recarga el launcher. */
+  async function handleBanRestart() {
+    try {
+      await handleLogout()
+    } catch {}
+    window.location.reload()
+  }
+
+  if (ban) return <BannedScreen ban={ban} onRestart={() => void handleBanRestart()} />
   if (screen === 'loading') return <LoadingScreen duration={bootDuration} onFilled={handleLogoFilled} />
   if (screen === 'access') return <AccessScreen onAuthenticated={handleAuthenticated} />
 
@@ -2037,6 +2078,7 @@ export default function Page() {
           localSkin={localSkin}
           skinTextureUrl={cloudSkin || profile.skinTextureUrl}
           onOpenProfile={openProfile}
+          onSkinChanged={() => setAvatarRefreshKey(Date.now())}
         />
       )}
 
