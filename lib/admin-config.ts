@@ -284,7 +284,12 @@ export function loadCachedConfig(): AdminConfig {
 export function saveCachedConfig(config: AdminConfig) {
   if (typeof window === 'undefined') return
   try {
-    window.localStorage.setItem(CONFIG_KEY, JSON.stringify(config))
+    const raw = JSON.stringify(config)
+    // localStorage admite ~5 MB y el documento compartido pasa de 20 MB por los
+    // banners de las instancias: serializarlo en cada sondeo solo gastaba CPU
+    // y la escritura terminaba fallando en silencio.
+    if (raw.length > 4_000_000) return
+    window.localStorage.setItem(CONFIG_KEY, raw)
   } catch {}
 }
 
