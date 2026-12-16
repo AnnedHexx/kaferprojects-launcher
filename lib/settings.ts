@@ -28,7 +28,6 @@ export type EkoSettings = {
   sidebarColor: string
   sidebarOpacity: number
   sidebarBlur: number
-  backgroundImage: string
   transparency: number
   animations: boolean
   uiScale: UiScale
@@ -66,7 +65,6 @@ export const defaultSettings: EkoSettings = {
   sidebarColor: '#141414',
   sidebarOpacity: 88,
   sidebarBlur: 0,
-  backgroundImage: '',
   transparency: 0,
   animations: true,
   uiScale: 'normal',
