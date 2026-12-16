@@ -29,6 +29,21 @@ const SKINS_RAW_URL = `https://gist.githubusercontent.com/AnnedHexx/${GIST_ID}/r
 // el móvil en menos de un minuto) para no golpear GitHub en cada imagen.
 const SKINS_TTL = 60_000
 
+// Staff (admins y baneos) en SU propio archivo, igual que las skins. El
+// documento compartido pesa más de 20 MB por los banners de las instancias:
+// leerlo entero en cada sondeo tardaba más de lo que el cliente aguanta (8 s)
+// y devolverlo en cada cambio hacía fallar al panel, que veía "no se pudo
+// publicar". Estos JSON son de unos pocos bytes: lectura y escritura al
+// instante, y respuesta pequeña.
+const STAFF_FILENAME = 'kafer-staff.json'
+const STAFF_RAW_URL = `https://gist.githubusercontent.com/AnnedHexx/${GIST_ID}/raw/${STAFF_FILENAME}`
+// Frescura del sondeo: el cliente pregunta cada 2 s, así que 1 s de caché en el
+// isolate basta para no repetir la petición sin retrasar ningún cambio.
+const STAFF_TTL = 1_000
+// Si el archivo todavía no existe se cae al documento compartido (builds
+// antiguos). Esa respaldo sí pesa 20 MB, así que se cachea bastante más.
+const STAFF_FALLBACK_TTL = 15_000
+
 // Los banners/iconos de las instancias viajan dentro del JSON y pueden pesar
 // varios MB (base64). El límite anterior de 96 KB hacía que publicar o editar
 // esas instancias fallara con 413 y el cliente se quedara sin sincronizar.
@@ -483,6 +498,111 @@ function cleanBan(raw) {
   if (reason) out.reason = reason
   out.at = iso(raw.at, new Date().toISOString())
   return out
+}
+
+// --- Staff (admins y baneos) en su propio archivo ---
+
+const cleanAdminList = (raw) =>
+  Array.isArray(raw)
+    ? Array.from(
+        new Set(raw.map((entry) => text(entry, 32).toLowerCase()).filter((entry) => entry && isGamertag(entry))),
+      ).slice(0, 50)
+    : []
+
+const cleanBanList = (raw) => (Array.isArray(raw) ? raw.slice(0, 1000).map(cleanBan).filter(Boolean) : [])
+
+let staffCache = { at: 0, ok: false, missing: true, admins: [], bans: [], updatedAt: '' }
+
+/**
+ * Texto del archivo de staff: primero la URL sin fijar a una revisión (con `t=`
+ * para saltarse la CDN, así siempre llega la última versión) y, solo si eso
+ * falla, la resolución por la API (archivo recién creado).
+ */
+async function readStaffText(env) {
+  try {
+    const res = await fetch(`${STAFF_RAW_URL}?t=${Date.now()}`, {
+      headers: { 'User-Agent': 'KaferProjects-Relay', Accept: 'application/json' },
+      cache: 'no-store',
+    })
+    if (res.ok) return await res.text()
+  } catch {}
+  try {
+    return await readGistText(env, STAFF_FILENAME, STAFF_RAW_URL)
+  } catch {
+    return null
+  }
+}
+
+/** Staff actual (admins y baneos). `force` salta la caché corta del isolate. */
+async function readStaff(env, force = false) {
+  const ttl = staffCache.missing ? STAFF_FALLBACK_TTL : STAFF_TTL
+  if (!force && staffCache.ok && Date.now() - staffCache.at < ttl) return staffCache
+  const body = await readStaffText(env)
+  if (body && body.trim()) {
+    try {
+      const parsed = JSON.parse(body)
+      staffCache = {
+        at: Date.now(),
+        ok: true,
+        missing: false,
+        admins: cleanAdminList(parsed.admins),
+        bans: cleanBanList(parsed.bans),
+        updatedAt: text(parsed.updatedAt, 40),
+      }
+      return staffCache
+    } catch {}
+  }
+  // Sin archivo: el staff sigue dentro del documento compartido. Se cachea más
+  // tiempo para no leer 20 MB en cada sondeo.
+  try {
+    const doc = await readDoc(env)
+    staffCache = {
+      at: Date.now(),
+      ok: true,
+      missing: true,
+      admins: cleanAdminList(doc.admins),
+      bans: cleanBanList(doc.bans),
+      updatedAt: text(doc.updatedAt, 40),
+    }
+  } catch {
+    staffCache = { ...staffCache, at: Date.now() }
+  }
+  return staffCache
+}
+
+/** Escribe SOLO el archivo del staff (unos pocos bytes). */
+async function writeStaff(env, admins, bans) {
+  const payload = { updatedAt: new Date().toISOString(), admins, bans }
+  const res = await fetch(`https://api.github.com/gists/${GIST_ID}`, {
+    method: 'PATCH',
+    headers: {
+      ...GITHUB_HEADERS,
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ files: { [STAFF_FILENAME]: { content: JSON.stringify(payload, null, 2) } } }),
+  })
+  if (!res.ok) throw new Error(`github-write-${res.status}`)
+  // El listado de archivos del Gist cambió: hay que volver a resolverlo.
+  gistMeta.etag = null
+  staffCache = { at: Date.now(), ok: true, missing: false, admins, bans, updatedAt: payload.updatedAt }
+  return payload
+}
+
+/**
+ * Actualiza el documento compartido EN SEGUNDO PLANO. Los builds antiguos
+ * siguen leyendo admins y baneos de ahí; el cambio no puede bloquear la
+ * respuesta (20 MB) así que se hace después de responder.
+ */
+async function syncStaffIntoDoc(env, admins, bans) {
+  try {
+    await mutate(env, (doc) => {
+      const same =
+        JSON.stringify(cleanAdminList(doc.admins)) === JSON.stringify(admins) &&
+        JSON.stringify(cleanBanList(doc.bans)) === JSON.stringify(bans)
+      return same ? null : { ...doc, admins, bans }
+    })
+  } catch {}
 }
 
 function cleanInstance(raw) {
@@ -1020,22 +1140,21 @@ export default {
       return new Response(object.body, { status: 200, headers })
     }
 
-    // Staff (admins y baneos): el panel lo publica por aquí cuando el equipo no
-    // tiene token de GitHub. Sin esto el cambio se quedaba solo en el equipo y
-    // el sondeo lo borraba 3 s después.
+    // Staff (admins y baneos): se guarda en su propio archivo (unos pocos
+    // bytes), así que leer y escribir es inmediato. Antes se leía y se
+    // devolvía el documento completo (más de 20 MB con los banners de las
+    // instancias): el sondeo se cortaba por tiempo y el panel no podía
+    // publicar el cambio.
     if (url.pathname === '/v1/staff') {
-      // Lectura ligera: solo admins y baneos. El documento completo pesa más de
-      // 10 MB con los banners de las instancias y en el móvil la lectura se
-      // cortaba por tiempo, así que los cambios de staff no llegaban nunca.
+      // Lectura ligera: solo admins y baneos, siempre frescos.
       if (request.method === 'GET') {
         try {
-          const doc = await readDoc(env)
-          return json({
-            ok: true,
-            admins: Array.isArray(doc.admins) ? doc.admins : [],
-            bans: Array.isArray(doc.bans) ? doc.bans : [],
-            updatedAt: doc.updatedAt || '',
-          })
+          const staff = await readStaff(env)
+          // Sin lectura posible se responde error (no listas vacías): el
+          // cliente conserva la última copia conocida en vez de creer que
+          // ya no hay administradores ni baneos.
+          if (!staff.ok) return json({ error: 'staff-unavailable' }, 503)
+          return json({ ok: true, admins: staff.admins, bans: staff.bans, updatedAt: staff.updatedAt })
         } catch {
           return json({ error: 'network' }, 502)
         }
@@ -1050,30 +1169,34 @@ export default {
       }
       try {
         const actor = text(staffBody?.actor, 32).toLowerCase()
-        const doc = await readDoc(env)
-        const allowed = new Set([
-          ...ROOT_ADMINS,
-          ...doc.admins.map((entry) => text(entry, 32).toLowerCase()),
-        ])
+        const current = await readStaff(env, true)
+        // Sin lectura no se puede autorizar ni fusionar: se rechaza en lugar
+        // de publicar a ciegas sobre una lista desconocida.
+        if (!current.ok) return json({ error: 'staff-unavailable' }, 503)
+        const currentAdmins = cleanAdminList(current.admins)
+        const allowed = new Set([...ROOT_ADMINS, ...currentAdmins])
         if (!actor || !allowed.has(actor)) return json({ error: 'not-authorized' }, 403)
-        const admins = Array.from(
-          new Set(
-            (Array.isArray(staffBody?.admins) ? staffBody.admins : [])
-              .map((entry) => text(entry, 32).toLowerCase())
-              .filter((entry) => entry && isGamertag(entry)),
-          ),
-        ).slice(0, 50)
-        // Se permite dejar la lista vacía: el dueño raíz (ROOT_ADMINS) conserva
-        // el acceso y puede volver a nombrar staff.
-        const bans = (Array.isArray(staffBody?.bans) ? staffBody.bans : [])
-          .slice(0, 1000)
-          .map(cleanBan)
-          .filter(Boolean)
+
+        const admins = cleanAdminList(staffBody?.admins)
+        const bans = cleanBanList(staffBody?.bans)
+
+        // Solo el dueño raíz puede dar de baja a un administrador: los admins
+        // del panel gestionan baneos y usuarios, pero no quitan a otro admin.
+        const removed = currentAdmins.filter((entry) => !admins.includes(entry))
+        if (removed.length > 0 && !ROOT_ADMINS.includes(actor)) {
+          return json({ error: 'only-root-can-remove-admins' }, 403)
+        }
+
         const changed =
-          JSON.stringify(doc.admins.map((entry) => text(entry, 32).toLowerCase())) !==
-            JSON.stringify(admins) || JSON.stringify(doc.bans) !== JSON.stringify(bans)
-        const next = changed ? await writeDoc(env, { ...doc, admins, bans }) : doc
-        return json({ ok: true, changed, config: next })
+          JSON.stringify(currentAdmins) !== JSON.stringify(admins) ||
+          JSON.stringify(cleanBanList(current.bans)) !== JSON.stringify(bans)
+        if (!changed) return json({ ok: true, changed: false, admins, bans, updatedAt: current.updatedAt })
+
+        const saved = await writeStaff(env, admins, bans)
+        // Los builds antiguos leen el staff del documento compartido: se
+        // actualiza en segundo plano para que también ellos vean el cambio.
+        ctx.waitUntil(syncStaffIntoDoc(env, admins, bans))
+        return json({ ok: true, changed: true, admins: saved.admins, bans: saved.bans, updatedAt: saved.updatedAt })
       } catch (error) {
         return json({ error: error.message || 'relay-error' }, 502)
       }
