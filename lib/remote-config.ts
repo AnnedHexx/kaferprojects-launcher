@@ -436,16 +436,23 @@ export type StaffSnapshot = { admins: string[]; bans: AdminConfig['bans']; updat
  * que el administrador recién añadido "desaparecía" y volvía a aparecer en el
  * siguiente turno. Mientras la nube no lo diga más nuevo, se ignora.
  */
-let lastStaffWrite: { at: number; updatedAt: string } | null = null
+let lastStaffWrite: { at: number; updatedAt: string; admins: string[]; bans: AdminConfig['bans'] } | null = null
 
-/** Margen para descartar respuestas atrasadas de este launcher. */
+/** Margen para confiar en lo que este launcher acaba de publicar. */
 const STAFF_WRITE_GRACE_MS = 5 * 60_000
 
-/** ¿Es una lectura anterior al último cambio que acabamos de publicar? */
-export function isStaleStaffSnapshot(updatedAt?: string): boolean {
-  if (!lastStaffWrite || !updatedAt) return false
-  if (Date.now() - lastStaffWrite.at > STAFF_WRITE_GRACE_MS) return false
-  return updatedAt <= lastStaffWrite.updatedAt
+/**
+ * Copia vigente del staff. Si la lectura va atrás respecto al último cambio
+ * publicado aquí (respuesta en vuelo hecha antes de escribir, o fuente
+ * atrasada), se devuelve lo publicado en lugar de lo leído: el sondeo nunca
+ * deshace el cambio y `staffRef` queda correcto, así el documento completo no
+ * lo pisa con una lista antigua.
+ */
+export function resolveStaffSnapshot(snapshot: StaffSnapshot): StaffSnapshot {
+  if (!lastStaffWrite || !snapshot.updatedAt) return snapshot
+  if (Date.now() - lastStaffWrite.at > STAFF_WRITE_GRACE_MS) return snapshot
+  if (snapshot.updatedAt > lastStaffWrite.updatedAt) return snapshot
+  return { admins: lastStaffWrite.admins, bans: lastStaffWrite.bans, updatedAt: lastStaffWrite.updatedAt }
 }
 
 /**
@@ -561,9 +568,9 @@ export async function applyStaffChange(
     }
     const clean = normalizeConfig({ admins: data.admins, bans: data.bans })
     const updatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString()
-    // Se anota qué se publicó para que una lectura anterior (aún en vuelo no
-    // pueda pisarlo en el sondeo siguiente.
-    lastStaffWrite = { at: Date.now(), updatedAt }
+    // Se anota qué se publicó para que una lectura anterior (aún en vuelo, o
+    // servida por una fuente atrasada) no pueda pisarlo en el sondeo siguiente.
+    lastStaffWrite = { at: Date.now(), updatedAt, admins: clean.admins, bans: clean.bans }
     return { admins: clean.admins, bans: clean.bans, updatedAt }
   } finally {
     clearTimeout(timer)
