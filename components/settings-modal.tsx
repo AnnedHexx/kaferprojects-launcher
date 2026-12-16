@@ -28,7 +28,6 @@ import { revealAccountPassword, confirmAndRememberPassword } from '@/lib/account
 import { SkinFace } from '@/components/skin-face'
 import { useClosing } from '@/lib/use-closing'
 import { isAndroidPlatform, subscribeToPlatform } from '@/lib/android-bridge'
-import { fitImageCover } from '@/lib/image-fit'
 import {
   clearSkinOverride,
   hasSkinOverride,
@@ -318,28 +317,6 @@ export function SettingsModal({
     setDraft({ ...defaultSettings })
   }
 
-  async function handleBackgroundFile(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    event.target.value = ''
-    if (!file) return
-    if (!file.type.startsWith('image/')) {
-      setAssetError('El fondo debe ser una imagen PNG, JPG o WEBP.')
-      return
-    }
-    const reader = new FileReader()
-    reader.onload = async () => {
-      setAssetError('')
-      try {
-        // Se recorta al tamaño del área para que LLenE el fondo sin deformarse.
-        const fitted = await fitImageCover(String(reader.result || ''))
-        set('backgroundImage', fitted || String(reader.result || ''))
-      } catch {
-        set('backgroundImage', String(reader.result || ''))
-      }
-    }
-    reader.readAsDataURL(file)
-  }
-
   // --- Skin elegida a mano (solo Android) ---
   const [skinRefresh, setSkinRefresh] = useState(0)
   const [skinOverrideOn, setSkinOverrideOn] = useState(false)
@@ -488,35 +465,6 @@ export function SettingsModal({
                       </Row>
                     </>
                   )}
-                  <Row
-                    title="Fondo del launcher"
-                    description="Elige una imagen de fondo. Se ajusta automáticamente para llenar toda la pantalla."
-                  >
-                    <div className="background-actions">
-                      <label className="settings-file-btn">
-                        Elegir imagen
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          onChange={handleBackgroundFile}
-                          aria-label="Elegir imagen de fondo"
-                        />
-                      </label>
-                      {draft.backgroundImage && (
-                        <button
-                          type="button"
-                          className="ghost-button"
-                          onClick={() => set('backgroundImage', '')}
-                        >
-                          <Trash2 /> Quitar
-                        </button>
-                      )}
-                    </div>
-                  </Row>
-                  <p className="settings-note">
-                    Recomendado: usa una imagen con el mismo tamaño/resolución que el fondo actual (1920×1080) para evitar errores de
-                    recorte o bandas vacías. Se adapta sola, pero así se ve exactamente como en el archivo original.
-                  </p>
                   {servers && servers.length > 0 && (
                     <p className="settings-note">
                       No hay una instancia predeterminada: al abrir KaferProjects Launcher no se selecciona ninguna. Elige una desde
