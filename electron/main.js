@@ -527,9 +527,23 @@ function raknetPing(host, port, timeoutMs = 1800) {
         const parts = info.split(';')
         // Aternos y otros hosts dormidos responden al ping con el MOTD
         // "This server is offline.": eso es un servidor apagado, no online.
+        // El host contestó, así que el estado es definitivo (no es una
+        // pérdida de paquetes): sirve para bloquear JUGAR igual que en móvil.
         const isOffline = /offline/i.test(`${parts[1] || ''} ${parts[7] || ''}`)
+        const latencyMs = Math.round(Date.now() - sentAt)
+        if (isOffline) {
+          return finish({
+            online: false,
+            dormant: true,
+            definitive: true,
+            edition: 'bedrock',
+            motd: parts[1] || '',
+            subMotd: parts[7] || '',
+            latencyMs,
+          })
+        }
         finish({
-          online: !isOffline,
+          online: true,
           players: Number.parseInt(parts[4], 10) || 0,
           maxPlayers: Number.parseInt(parts[5], 10) || 0,
           motd: parts[1] || '',
@@ -537,7 +551,7 @@ function raknetPing(host, port, timeoutMs = 1800) {
           version: parts[3] || '',
           protocol: Number.parseInt(parts[2], 10) || 0,
           gamemode: parts[8] || '',
-          latencyMs: Math.round(Date.now() - sentAt),
+          latencyMs,
         })
       } catch {
         finish({ online: false })
@@ -556,70 +570,125 @@ function raknetPing(host, port, timeoutMs = 1800) {
  *  `GET /v1/join` con 200 cuando el servidor está vivo (protocolo observado en
  *  el tráfico real del cliente del juego). El conteo de jugadores no está
  *  expuesto en esta señalización. */
-function netherNetPing(host, port, timeoutMs = 2500) {
+/** `GET /v1/join` en claro o por TLS (mismo puerto). Resuelve `{ status, body }`
+ *  o `null` si el puerto no habla HTTP. */
+function netherNetGet(host, port, useTls, timeoutMs) {
   return new Promise((resolve) => {
     const net = require('node:net')
-    const socket = net.connect({ host, port })
+    const tls = require('node:tls')
+    const socket = useTls
+      ? tls.connect({ host, port, servername: host, rejectUnauthorized: false })
+      : net.connect({ host, port })
     let done = false
+    let sent = false
     const chunks = []
-    const sentAt = Date.now()
+    let seenStatus = null
+    const startedAt = Date.now()
     const finish = (result) => {
       if (done) return
       done = true
       try { socket.destroy() } catch {}
-      resolve(result)
+      resolve(result && { ...result, latencyMs: Date.now() - startedAt })
     }
-    const timer = setTimeout(() => finish({ online: false }), timeoutMs)
-    socket.on('connect', () => {
+    const timer = setTimeout(() => {
+      // Sin respuesta utilizable: si llegó una línea de estado, se devuelve
+      // tal cual (así el llamador decide); si no, `null`.
+      finish(seenStatus ? { status: seenStatus.status, body: seenStatus.body } : null)
+    }, timeoutMs)
+    const send = () => {
+      if (sent || done) return
+      sent = true
       socket.write(
         `GET /v1/join HTTP/1.1\r\nHost: ${host}:${port}\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: KaferProjectsLauncher/${APP_VERSION}\r\n\r\n`,
       )
-    })
+    }
+    socket.on('connect', send)
+    socket.on('secureConnect', send)
     socket.on('data', (chunk) => {
       chunks.push(chunk)
       const text = Buffer.concat(chunks).toString('utf8')
-      const head = text.slice(0, 64)
-      const match = head.match(/HTTP\/[\d.]+ (\d{3})/)
+      const match = text.slice(0, 64).match(/HTTP\/[\d.]+ (\d{3})/)
       if (!match) return
-      if (match[1] !== '200') {
-        clearTimeout(timer)
-        return finish({ online: false })
-      }
-      // El cuerpo trae el nombre del servidor. Un servidor Aternos dormido
-      // responde 200 con name "This server is offline.": hay que mirarlo.
+      const status = Number(match[1])
       const split = text.indexOf('\r\n\r\n')
-      if (split < 0) return
-      const rawBody = text.slice(split + 4)
-      if (!rawBody.trim()) return
-      let name = ''
+      const body = split >= 0 ? text.slice(split + 4) : ''
+      seenStatus = { status, body }
+      // Respuesta sin cuerpo (redirección, error): se resuelve ya.
+      if (status < 200 || status >= 300 || !body.trim()) {
+        clearTimeout(timer)
+        return finish({ status, body })
+      }
+      // 200: se espera a que el cuerpo se pueda leer completo.
       try {
-        const json = JSON.parse(rawBody)
-        name = String(json?.name || json?.motd || '')
+        JSON.parse(body)
       } catch {
-        // Cuerpo incompleto o con chunked encoding: seguimos esperando.
         return
       }
       clearTimeout(timer)
-      if (/server is offline/i.test(name)) {
-        return finish({ online: false, motd: name, transport: 'nethernet' })
-      }
-      finish({
-        online: true,
-        transport: 'nethernet',
-        players: null,
-        maxPlayers: null,
-        playersUnknown: true,
-        motd: name,
-        subMotd: '',
-        version: '',
-        protocol: 0,
-        gamemode: '',
-        latencyMs: Math.round(Date.now() - sentAt),
-      })
+      finish({ status, body })
     })
-    socket.on('error', () => { clearTimeout(timer); finish({ online: false }) })
-    socket.on('close', () => { clearTimeout(timer); finish({ online: false }) })
+    socket.on('error', () => { clearTimeout(timer); finish(seenStatus || null) })
+    socket.on('close', () => { clearTimeout(timer); finish(seenStatus || null) })
   })
+}
+
+/** Convierte la respuesta HTTP de `/v1/join` en el estado de la instancia. */
+function netherNetResult(response) {
+  const { status, body } = response
+  if (status !== 200) return { online: false }
+  // El proxy puede contestar 200 con un aviso propio aunque el servidor esté
+  // apagado ("This server is offline."). Eso no es jugable: se marca dormido y
+  // el estado es definitivo, igual que en Android.
+  if (/server is offline|server not found/i.test(body)) {
+    const name = (() => {
+      try {
+        const json = JSON.parse(body)
+        return String(json?.name || json?.motd || '')
+      } catch {
+        return ''
+      }
+    })()
+    return { online: false, dormant: true, definitive: true, motd: name, transport: 'nethernet' }
+  }
+  let name = ''
+  let players = null
+  let maxPlayers = null
+  let version = ''
+  try {
+    const json = JSON.parse(body)
+    name = String(json?.name || json?.motd || '')
+    players = Number.isFinite(json?.players) ? json.players : null
+    maxPlayers = Number.isFinite(json?.maxPlayers) ? json.maxPlayers : null
+    version = String(json?.version || '')
+  } catch {}
+  return {
+    online: true,
+    transport: 'nethernet',
+    players,
+    maxPlayers,
+    playersUnknown: !(maxPlayers > 0),
+    motd: name,
+    subMotd: '',
+    version,
+    protocol: 0,
+    gamemode: '',
+  }
+}
+
+function netherNetPing(host, port, timeoutMs = 2500) {
+  return (async () => {
+    const plain = await netherNetGet(host, port, false, timeoutMs)
+    // Algunos proxies —Aternos— contestan 301 a HTTPS en ese mismo puerto, así
+    // que se sigue el salto antes de dar la instancia por muerta.
+    const response =
+      plain && plain.status >= 300 && plain.status < 400
+        ? await netherNetGet(host, port, true, timeoutMs)
+        : plain
+    if (!response) return { online: false }
+    const result = netherNetResult(response)
+    if (typeof response.latencyMs === 'number') result.latencyMs = response.latencyMs
+    return result
+  })()
 }
 
 // --- Ping Java (TCP Status/SLP con descubrimiento SRV) ---
@@ -696,6 +765,18 @@ function javaPing(host, port, timeoutMs = 2500) {
         const strVar = readVarint(body, 1)
         if (!strVar) return finish({ online: false, edition: 'java' })
         const json = JSON.parse(body.subarray(1 + strVar.length, 1 + strVar.length + strVar.value).toString('utf8'))
+        const description = json?.description
+        const motd =
+          typeof description === 'string'
+            ? description
+            : [description?.text, ...(Array.isArray(description?.extra) ? description.extra.map((entry) => entry?.text) : [])]
+                .filter(Boolean)
+                .join(' ')
+        // Un proxy dormido responde al SLP con "This server is offline.": el
+        // host contestó, así que el estado es definitivo (no un timeout).
+        if (/server is offline|server not found/i.test(motd)) {
+          return finish({ online: false, dormant: true, definitive: true, edition: 'java', motd })
+        }
         finish({
           online: true,
           edition: 'java',
@@ -703,9 +784,7 @@ function javaPing(host, port, timeoutMs = 2500) {
           // Algunos hosts (Aternos) ocultan el conteo real: max=0 → mostramos '—' en la UI
           playersUnknown: !(json?.players && json.players.max > 0),
           maxPlayers: json?.players?.max || 0,
-          motd: typeof json?.description === 'string'
-            ? json.description
-            : json?.description?.text || json?.description?.extra?.[0]?.text || '',
+          motd,
           version: json?.version?.name || '',
           latencyMs: sentAt ? Date.now() - sentAt : null,
         })
@@ -720,6 +799,17 @@ function javaPing(host, port, timeoutMs = 2500) {
 // sabemos que el Instancia habla Bedrock (y al revés).
 const serverEditionCache = new Map()
 
+/** Instancias alojadas en Aternos: su proxy no es el servidor. */
+function isAternosHost(host) {
+  const lower = String(host || '').trim().toLowerCase()
+  return (
+    lower.endsWith('.aternos.me') ||
+    lower.endsWith('.aternos.org') ||
+    lower.endsWith('.aternos.os') ||
+    lower.endsWith('.aternos.life')
+  )
+}
+
 ipcMain.handle('server:ping', async (_event, options = {}) => {
   const rawHost = String(options.ip || '').trim()
   const port = Number.parseInt(String(options.port || ''), 10) || 19132
@@ -727,11 +817,40 @@ ipcMain.handle('server:ping', async (_event, options = {}) => {
   const cacheKey = `${rawHost.toLowerCase()}:${port}`
   const known = serverEditionCache.get(cacheKey)
 
+  // Aternos: su proxy Java no es el servidor —contesta al SLP con estados
+  // falsos tipo "● Online" y ~140 ms— y dejaba verdes que no correspondían.
+  // En Android ya se saltaba Java; aquí se replica el mismo orden: primero
+  // NetherNet (HTTP/HTTPS en el puerto del juego) y después RakNet, que es lo
+  // único que da el estado real de la instancia.
+  if (isAternosHost(rawHost)) {
+    const probe = async (run) => {
+      try {
+        const result = await run()
+        if (result && (result.online || result.definitive)) return result
+      } catch {}
+      return null
+    }
+    const found =
+      (await probe(() => netherNetPing(rawHost, port))) || (await probe(() => raknetPing(rawHost, port)))
+    if (!found) {
+      for (const fallback of [19132, 25565]) {
+        if (fallback === port) continue
+        const result = await probe(() => raknetPing(rawHost, fallback))
+        if (result) return { ...result, edition: result.edition || 'bedrock' }
+      }
+      // Ningún transporte de juego contestó: no se afirma nada (un timeout
+      // puede ser pérdida de paquetes), igual que en Android.
+      return { online: false }
+    }
+    serverEditionCache.set(cacheKey, 'bedrock')
+    return { ...found, edition: found.edition || 'bedrock' }
+  }
+
   // 1) Bedrock directo (RakNet UDP)
   if (known !== 'java') {
     try {
       const result = await raknetPing(rawHost, port)
-      if (result.online) {
+      if (result.online || result.definitive) {
         serverEditionCache.set(cacheKey, 'bedrock')
         return { ...result, edition: 'bedrock' }
       }
@@ -742,7 +861,7 @@ ipcMain.handle('server:ping', async (_event, options = {}) => {
   if (known !== 'java') {
     try {
       const result = await netherNetPing(rawHost, port)
-      if (result.online) {
+      if (result.online || result.definitive) {
         serverEditionCache.set(cacheKey, 'bedrock')
         return { ...result, edition: 'bedrock' }
       }
@@ -763,7 +882,7 @@ ipcMain.handle('server:ping', async (_event, options = {}) => {
       const attempts = target.host === rawHost && target.port === port ? [target] : [target, { host: rawHost, port }]
       for (const attempt of attempts) {
         const result = await javaPing(attempt.host, attempt.port)
-        if (result.online) {
+        if (result.online || result.definitive) {
           serverEditionCache.set(cacheKey, 'java')
           return { ...result, edition: 'java' }
         }
