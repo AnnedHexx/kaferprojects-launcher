@@ -513,6 +513,9 @@ const cleanBanList = (raw) => (Array.isArray(raw) ? raw.slice(0, 1000).map(clean
 
 let staffCache = { at: 0, ok: false, missing: true, admins: [], bans: [], updatedAt: '' }
 
+/** Copia del staff en KV: se lee y se escribe al instante, sin CDN de por medio. */
+const STAFF_KV_KEY = 'staff/current'
+
 /**
  * Texto del archivo de staff: primero la URL sin fijar a una revisión (con `t=`
  * para saltarse la CDN, así siempre llega la última versión) y, solo si eso
@@ -533,27 +536,65 @@ async function readStaffText(env) {
   }
 }
 
-/** Staff actual (admins y baneos). `force` salta la caché corta del isolate. */
+/** Admins y baneos ya limpios de un JSON cualquiera (KV, Gist o documento). */
+const staffFrom = (parsed) => ({
+  admins: cleanAdminList(parsed?.admins),
+  bans: cleanBanList(parsed?.bans),
+  updatedAt: text(parsed?.updatedAt, 40),
+})
+
+/** Staff desde KV: lo último que publicó este relay, visible al instante. */
+async function readStaffKv(env) {
+  if (!env.FILES) return null
+  try {
+    const raw = await env.FILES.get(STAFF_KV_KEY)
+    return raw ? staffFrom(JSON.parse(raw)) : null
+  } catch {
+    return null
+  }
+}
+
+/** Staff desde el archivo del Gist (respaldo durable). */
+async function readStaffGist(env) {
+  try {
+    const body = await readStaffText(env)
+    return body && body.trim() ? staffFrom(JSON.parse(body)) : null
+  } catch {
+    return null
+  }
+}
+
+/** De varias copias se queda la más reciente (los ISO-8601 se comparan solos). */
+const newestStaff = (...list) =>
+  list.reduce((best, item) => (item && (!best || item.updatedAt > best.updatedAt) ? item : best), null)
+
+/**
+ * Staff actual (admins y baneos). `force` salta la caché corta del isolate.
+ *
+ * Se leen KV y el Gist a la vez y gana la más nueva. La URL del Gist pasa por
+ * una CDN que tarda minutos en reflejar una escritura: usándola sola, el
+ * sondeo de 2 s devolvía la lista anterior y el administrador recién añadido
+ * "desaparecía" y volvía a aparecer unos segundos después.
+ */
 async function readStaff(env, force = false) {
   const ttl = staffCache.missing ? STAFF_FALLBACK_TTL : STAFF_TTL
   if (!force && staffCache.ok && Date.now() - staffCache.at < ttl) return staffCache
-  const body = await readStaffText(env)
-  if (body && body.trim()) {
-    try {
-      const parsed = JSON.parse(body)
-      staffCache = {
-        at: Date.now(),
-        ok: true,
-        missing: false,
-        admins: cleanAdminList(parsed.admins),
-        bans: cleanBanList(parsed.bans),
-        updatedAt: text(parsed.updatedAt, 40),
-      }
-      return staffCache
-    } catch {}
+
+  const [kv, gist] = await Promise.all([readStaffKv(env), readStaffGist(env)])
+  // Lo ya servido (p. ej. lo que este isolate acaba de publicar) entra en la
+  // comparación: una fuente atrasada nunca deshace un cambio confirmado.
+  const served =
+    staffCache.ok && !staffCache.missing
+      ? { admins: staffCache.admins, bans: staffCache.bans, updatedAt: staffCache.updatedAt }
+      : null
+  const best = newestStaff(kv, gist, served)
+  if (best) {
+    staffCache = { at: Date.now(), ok: true, missing: false, ...best }
+    return staffCache
   }
-  // Sin archivo: el staff sigue dentro del documento compartido. Se cachea más
-  // tiempo para no leer 20 MB en cada sondeo.
+
+  // Sin archivo ni KV: el staff sigue dentro del documento compartido. Se
+  // cachea más tiempo para no leer 20 MB en cada sondeo.
   try {
     const doc = await readDoc(env)
     staffCache = {
@@ -585,6 +626,14 @@ async function writeStaff(env, admins, bans) {
   if (!res.ok) throw new Error(`github-write-${res.status}`)
   // El listado de archivos del Gist cambió: hay que volver a resolverlo.
   gistMeta.etag = null
+  // Copia en KV: la URL del Gist tarda minutos en actualizarse, así que sin
+  // esta copia el sondeo inmediato devolvía la lista anterior y el cambio
+  // parecía deshacerse.
+  if (env.FILES) {
+    try {
+      await env.FILES.put(STAFF_KV_KEY, JSON.stringify(payload))
+    } catch {}
+  }
   staffCache = { at: Date.now(), ok: true, missing: false, admins, bans, updatedAt: payload.updatedAt }
   return payload
 }
