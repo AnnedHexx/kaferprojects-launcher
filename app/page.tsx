@@ -64,8 +64,8 @@ import {
   fetchFreshConfig,
   fetchStaffConfig,
   isRemoteSyncEnabled,
-  isStaleStaffSnapshot,
   mergeInstanceLists,
+  resolveStaffSnapshot,
 } from '@/lib/remote-config'
 import { isCloudWritable, isRelayEnabled, relayPost } from '@/lib/relay'
 import { decryptJson, encryptJson } from '@/lib/secure-crypto'
@@ -397,7 +397,6 @@ export default function Page() {
   const configSignatureRef = useRef('')
   // Último staff leído por el endpoint ligero (admins y baneos).
   const staffRef = useRef<{ admins: string[]; bans: AdminConfig['bans'] } | null>(null)
-  const staffSignatureRef = useRef('')
   // Firma del documento completo (instancias/perfiles) leído por el relay.
   const fullSignatureRef = useRef('')
   const [editingServer, setEditingServer] = useState<CustomServer | null>(null)
@@ -986,16 +985,22 @@ export default function Page() {
     let cancelled = false
     async function syncStaff() {
       try {
-        const staff = await fetchStaffConfig()
-        if (cancelled || !staff) return
+        const fetched = await fetchStaffConfig()
+        if (cancelled || !fetched) return
         // Una respuesta pedida justo antes de publicar un cambio no puede
-        // deshacerlo: traería la lista anterior y el admin "desaparecería".
-        if (isStaleStaffSnapshot(staff.updatedAt)) return
-        const signature = JSON.stringify([staff.admins, staff.bans])
-        if (signature === staffSignatureRef.current) return
-        staffSignatureRef.current = signature
+        // deshacerlo: mientras la nube no lo diga más nuevo, se sirve lo
+        // publicado aquí.
+        const staff = resolveStaffSnapshot(fetched)
         staffRef.current = staff
+        // Se compara con el estado REAL y no con una firma guardada: abrir el
+        // panel de admin sustituye la lista por la caché local (que no llega a
+        // guardarse cuando el documento pasa de 4 MB) y, con la firma ya
+        // puesta, el sondeo nunca volvía a corregirla.
         setRemoteConfig((current) => {
+          const same =
+            JSON.stringify(current.admins) === JSON.stringify(staff.admins) &&
+            JSON.stringify(current.bans) === JSON.stringify(staff.bans)
+          if (same) return current
           const next = { ...current, admins: staff.admins, bans: staff.bans }
           saveCachedConfig(next)
           return next
@@ -1782,7 +1787,14 @@ export default function Page() {
               className="admin-open"
               onClick={() => {
                 // Refresca los códigos y usos guardados por otras sesiones del mismo equipo.
-                setRemoteConfig(loadCachedConfig())
+                // El staff va aparte: esa caché puede ir atrás (el documento
+                // completo no se guarda por tamaño) y el panel actuaría sobre
+                // una lista antigua, quitando administradores de más.
+                const cached = loadCachedConfig()
+                const staffOnOpen = staffRef.current
+                setRemoteConfig(
+                  staffOnOpen ? { ...cached, admins: staffOnOpen.admins, bans: staffOnOpen.bans } : cached,
+                )
                 setShowAdmin(true)
               }}
               title="Panel de administración"
