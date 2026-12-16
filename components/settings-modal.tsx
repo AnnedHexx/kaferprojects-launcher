@@ -172,6 +172,7 @@ export function SettingsModal({
   localSkin,
   skinTextureUrl,
   onOpenProfile,
+  onSkinChanged,
 }: {
   settings: EkoSettings
   onSave: (settings: EkoSettings) => void
@@ -184,6 +185,8 @@ export function SettingsModal({
   localSkin?: string | null
   skinTextureUrl?: string
   onOpenProfile?: (gamertag: string) => void
+  /** Avisa al launcher para repintar la cabeza del menú al cambiar la skin. */
+  onSkinChanged?: () => void
 }) {
   const { closing, requestClose } = useClosing(onClose)
   const isAndroid = useIsAndroidPlatform()
@@ -343,6 +346,7 @@ export function SettingsModal({
       setSkinOverride(skin, gamertag, xuid)
       setSkinOverrideOn(true)
       setSkinRefresh((value) => value + 1)
+      onSkinChanged?.()
       setSkinStatus('Skin aplicada en este dispositivo.')
       try {
         await uploadSkinToRelay(gamertag, xuid, skin)
@@ -359,6 +363,7 @@ export function SettingsModal({
     clearSkinOverride(profile?.gamertag, profile?.xuid)
     setSkinOverrideOn(false)
     setSkinRefresh((value) => value + 1)
+    onSkinChanged?.()
     setSkinStatus('')
   }
 
