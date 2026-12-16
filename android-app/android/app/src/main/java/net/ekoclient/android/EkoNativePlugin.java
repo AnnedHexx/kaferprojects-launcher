@@ -566,8 +566,8 @@ public class EkoNativePlugin extends Plugin {
     /** Instancias alojadas en Aternos: su estado solo vale desde RakNet. */
     private boolean isAternosHost(String host) {
         String lower = host.toLowerCase();
-        return lower.endsWith(".aternos.me") || lower.endsWith(".aternos.os")
-            || lower.endsWith(".aternos.life");
+        return lower.endsWith(".aternos.me") || lower.endsWith(".aternos.org")
+            || lower.endsWith(".aternos.os") || lower.endsWith(".aternos.life");
     }
 
     /** Marca que el servidor cerró sin enviar nada: vale reintentar. */
