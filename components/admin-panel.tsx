@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { Ban, Check, Shield, Trash2, UserPlus, X } from 'lucide-react'
 import { type AdminConfig } from '@/lib/admin-config'
 import { applyStaffChange } from '@/lib/remote-config'
+import { isAdminGamertag } from '@/lib/roles'
 
 type Props = {
   gamertag: string
@@ -21,19 +22,28 @@ export function AdminPanel({ gamertag, config, onChange, onClose }: Props) {
   const [newAdmin, setNewAdmin] = useState('')
   const [status, setStatus] = useState<Status | null>(null)
   const [busy] = useState(false)
+  // Solo el dueño raíz puede dar de baja a un administrador del panel.
+  const canRemoveAdmins = isAdminGamertag(gamertag)
 
   function update(next: AdminConfig) {
+    const previous = config
     const stamped = { ...next, updatedAt: new Date().toISOString() }
     onChange(stamped)
-    // Se publica al instante (por el relay si este equipo no tiene token) para
-    // que todos los launchers vean el cambio de staff en segundos.
+    // Se publica al instante por el relay (el staff vive en su propio archivo,
+    // de unos pocos bytes), así que el cambio llega al resto de launchers en
+    // segundos y la respuesta es inmediata.
     setStatus({ text: 'Guardando cambios…' })
     void applyStaffChange(gamertag, stamped.admins, stamped.bans)
-      .then((config) => {
-        if (config) onChange(config)
+      .then((staff) => {
+        // Solo se fusiona el trozo de staff: instancias, perfiles y cuentas
+        // siguen mandando la nube, que es mucho más grande que esto.
+        if (staff) onChange({ ...stamped, admins: staff.admins, bans: staff.bans })
         setStatus({ text: 'Cambios aplicados en todos los launchers.' })
       })
       .catch(() => {
+        // No se guardó: se revierte para no dejar en pantalla una lista que la
+        // nube no tiene (el sondeo la volvería a poner en unos segundos).
+        onChange(previous)
         setStatus({ text: 'No se pudo publicar el cambio en la nube.', error: true })
       })
   }
@@ -119,8 +129,9 @@ export function AdminPanel({ gamertag, config, onChange, onClose }: Props) {
           <section className="admin-card">
             <h3><Ban /> Banear usuario</h3>
             <p>
-              Un usuario baneado no podrá entrar: su launcher se quedará cargando y, si lo está usando ahora mismo,
-              se bloqueará en pocos segundos. Puedes usar el gamertag, el XUID o ambos.
+              Un usuario baneado no podrá entrar: verá un aviso con el motivo («Has sido baneado por: …») antes de
+              reiniciar su launcher y, si lo está usando ahora mismo, ese aviso aparece en pocos segundos.
+              Puedes usar el gamertag, el XUID o ambos.
             </p>
             <div className="admin-grid">
               <input
@@ -165,7 +176,12 @@ export function AdminPanel({ gamertag, config, onChange, onClose }: Props) {
 
           <section className="admin-card">
             <h3><UserPlus /> Administradores</h3>
-            <p>Los administradores ven este panel y pueden gestionar usuarios y configuración.</p>
+            <p>
+              Los administradores ven este panel y pueden gestionar usuarios y configuración.
+              {canRemoveAdmins
+                ? ' Puedes añadir y quitar administradores.'
+                : ' Solo el dueño del proyecto puede quitar administradores.'}
+            </p>
             <div className="admin-actions">
               <input
                 value={newAdmin}
@@ -185,9 +201,11 @@ export function AdminPanel({ gamertag, config, onChange, onClose }: Props) {
                     <strong>{tag}</strong>
                     <span>Administrador</span>
                   </div>
-                  <button className="btn-ghost" onClick={() => removeAdmin(tag)} aria-label={`Quitar admin ${tag}`}>
-                    <Trash2 />
-                  </button>
+                  {canRemoveAdmins && (
+                    <button className="btn-ghost" onClick={() => removeAdmin(tag)} aria-label={`Quitar admin ${tag}`}>
+                      <Trash2 />
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
