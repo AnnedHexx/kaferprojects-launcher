@@ -455,6 +455,48 @@ export function resolveStaffSnapshot(snapshot: StaffSnapshot): StaffSnapshot {
   return { admins: lastStaffWrite.admins, bans: lastStaffWrite.bans, updatedAt: lastStaffWrite.updatedAt }
 }
 
+const STAFF_CACHE_KEY = 'eko.staff.v1'
+
+/** Último valor escrito: el sondeo va cada 2 s y no hay por qué reescribirlo. */
+let lastStaffCache = ''
+
+/**
+ * Copia local del staff: unos pocos bytes, SIEMPRE caben.
+ *
+ * La caché general no sirve para esto: el documento compartido pasa de 4 MB y
+ * `saveCachedConfig` lo descarta, así que un launcher que arranca sin poder
+ * leer la nube no tenía ni administradores ni baneos y alguien baneado entraba
+ * igual. El staff se guarda aparte y se relee antes de la primera petición.
+ */
+export function loadCachedStaff(): StaffSnapshot | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(STAFF_CACHE_KEY)
+    if (!raw) return null
+    lastStaffCache = raw
+    const parsed = JSON.parse(raw) as { admins?: unknown; bans?: unknown; updatedAt?: unknown }
+    const clean = normalizeConfig({ admins: parsed.admins, bans: parsed.bans })
+    return {
+      admins: clean.admins,
+      bans: clean.bans,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Guarda la copia local solo cuando cambia (el sondeo va cada 2 s). */
+export function saveCachedStaff(snapshot: StaffSnapshot) {
+  if (typeof window === 'undefined') return
+  try {
+    const raw = JSON.stringify({ admins: snapshot.admins, bans: snapshot.bans, updatedAt: snapshot.updatedAt })
+    if (raw === lastStaffCache) return
+    lastStaffCache = raw
+    window.localStorage.setItem(STAFF_CACHE_KEY, raw)
+  } catch {}
+}
+
 /**
  * Lee SOLO el staff (admins y baneos) por el endpoint ligero del relay.
  *
@@ -571,7 +613,11 @@ export async function applyStaffChange(
     // Se anota qué se publicó para que una lectura anterior (aún en vuelo, o
     // servida por una fuente atrasada) no pueda pisarlo en el sondeo siguiente.
     lastStaffWrite = { at: Date.now(), updatedAt, admins: clean.admins, bans: clean.bans }
-    return { admins: clean.admins, bans: clean.bans, updatedAt }
+    const snapshot = { admins: clean.admins, bans: clean.bans, updatedAt }
+    // Se guarda en local: si este equipo se queda sin red, el baneo aplicado
+    // aquí sigue vigente en el arranque siguiente.
+    saveCachedStaff(snapshot)
+    return snapshot
   } finally {
     clearTimeout(timer)
   }
