@@ -64,9 +64,12 @@ import {
   fetchFreshConfig,
   fetchStaffConfig,
   isRemoteSyncEnabled,
+  loadCachedStaff,
   mergeInstanceLists,
   resolveStaffSnapshot,
+  saveCachedStaff,
 } from '@/lib/remote-config'
+import { resolveXuid } from '@/lib/microsoft-auth'
 import { isCloudWritable, isRelayEnabled, relayPost } from '@/lib/relay'
 import { decryptJson, encryptJson } from '@/lib/secure-crypto'
 import {
@@ -408,6 +411,9 @@ export default function Page() {
   const [addonBusy, setAddonBusy] = useState(false)
   const [addonTick, setAddonTick] = useState(0)
   const [profile, setProfile] = useState<AuthProfile>({ gamertag: '', email: '', isAdmin: false })
+  // XUID de la cuenta para los baneos: el login es local y no guarda uno, así
+  // que un baneo hecho solo por XUID no podía coincidir nunca.
+  const [banXuid, setBanXuid] = useState('')
   const [settings, setSettings] = useState<EkoSettings>(() => loadSettings())
   const [settingsPreview, setSettingsPreview] = useState<EkoSettings | null>(null)
   const [avatarRefreshKey, setAvatarRefreshKey] = useState(() => Date.now())
@@ -415,7 +421,14 @@ export default function Page() {
   const publishedSkinRef = useRef('')
   const publishedSkinsRef = useRef('')
   const [showAdmin, setShowAdmin] = useState(false)
-  const [remoteConfig, setRemoteConfig] = useState<AdminConfig>(() => loadCachedConfig())
+  // El staff (admins y baneos) se relee de su propia caché: el documento
+  // completo no cabe en localStorage, así que sin esto un arranque sin red no
+  // tenía baneos y alguien baneado entraba igual.
+  const [remoteConfig, setRemoteConfig] = useState<AdminConfig>(() => {
+    const cached = loadCachedConfig()
+    const staff = loadCachedStaff()
+    return staff ? { ...cached, admins: staff.admins, bans: staff.bans } : cached
+  })
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; server: LauncherServer } | null>(null)
   // Baúl cifrado de instancias privadas: clave/cuenta para sincronizarlo.
   const vaultKeyRef = useRef<CryptoKey | null>(null)
@@ -505,8 +518,38 @@ export default function Page() {
     return subscribeToPlatform(sync)
   }, [])
 
-  
-  const ban = useMemo(() => banFor(remoteConfig, profile), [remoteConfig, profile])
+  // El panel permite banear solo por XUID, pero el login local no guarda el
+  // XUID de la cuenta: sin resolverlo, ese baneo no podía coincidir nunca. Se
+  // pide una sola vez (y se guarda) mientras haya un baneo así pendiente.
+  useEffect(() => {
+    const tag = profile.gamertag
+    if (!tag || profile.xuid) return
+    if (!remoteConfig.bans.some((entry) => entry.xuid && !entry.gamertag)) return
+    const key = `eko.xuid.${tag.toLowerCase()}`
+    try {
+      const cached = window.localStorage.getItem(key)
+      if (cached) {
+        setBanXuid(cached)
+        return
+      }
+    } catch {}
+    let alive = true
+    void resolveXuid(tag).then((xuid) => {
+      if (!alive || !xuid) return
+      setBanXuid(xuid)
+      try {
+        window.localStorage.setItem(key, xuid)
+      } catch {}
+    })
+    return () => {
+      alive = false
+    }
+  }, [profile.gamertag, profile.xuid, remoteConfig.bans])
+
+  const ban = useMemo(
+    () => banFor(remoteConfig, { gamertag: profile.gamertag, xuid: profile.xuid || banXuid }),
+    [remoteConfig, profile.gamertag, profile.xuid, banXuid],
+  )
   // Barra lateral: 1 icono que cambia con la selección; solo se acumulan las instancias donde picaste JUGAR.
   const joinedServers = quick
     .map((item) => allServers.find((entry) => entry.id === item.id))
@@ -983,6 +1026,10 @@ export default function Page() {
   // para las instancias y los perfiles.
   useEffect(() => {
     let cancelled = false
+    // Arranque con la última copia conocida: mientras no llegue la primera
+    // lectura, el documento completo (que puede ir atrás) no puede pisar el
+    // staff ni dejar los baneos vacíos.
+    if (!staffRef.current) staffRef.current = loadCachedStaff()
     async function syncStaff() {
       try {
         const fetched = await fetchStaffConfig()
@@ -992,6 +1039,7 @@ export default function Page() {
         // publicado aquí.
         const staff = resolveStaffSnapshot(fetched)
         staffRef.current = staff
+        saveCachedStaff(staff)
         // Se compara con el estado REAL y no con una firma guardada: abrir el
         // panel de admin sustituye la lista por la caché local (que no llega a
         // guardarse cuando el documento pasa de 4 MB) y, con la firma ya
@@ -1652,8 +1700,12 @@ export default function Page() {
     if (!found) {
       const fresh = await fetchFreshConfig().catch(() => null)
       if (fresh) {
-        setRemoteConfig(fresh)
-        saveCachedConfig(fresh)
+        // El documento puede ir atrás en el staff: se le aplica encima para que
+        // buscar una instancia por código no borre administradores ni baneos.
+        const staff = staffRef.current
+        const withStaff = staff ? { ...fresh, admins: staff.admins, bans: staff.bans } : fresh
+        setRemoteConfig(withStaff)
+        saveCachedConfig(withStaff)
         found = lookup(fresh)
       }
     }
