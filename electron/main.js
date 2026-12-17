@@ -3,7 +3,7 @@ const os = require('node:os')
 const fs = require('node:fs')
 const path = require('node:path')
 const zlib = require('node:zlib')
-const { spawn, spawnSync } = require('node:child_process')
+const { spawn, execFile } = require('node:child_process')
 const { installTo } = require('./installer-core')
 const { DiscordPresence } = require('./discord-presence')
 const { registerSecureIpc } = require('./secure-store')
@@ -65,6 +65,19 @@ function logBoot(message) {
     fs.mkdirSync(configDir, { recursive: true })
     fs.appendFileSync(path.join(configDir, 'boot.log'), `[${new Date().toISOString()}] ${message}\n`)
   } catch {}
+}
+
+// Diagnóstico de bloqueos (solo con EKO_DEBUG=1): si el bucle de eventos del
+// proceso principal se queda sin avanzar (una operación síncrona larga), este
+// latido llega tarde y lo deja anotado en el log con su duración.
+if (process.env.EKO_DEBUG === '1') {
+  let latido = Date.now()
+  setInterval(() => {
+    const ahora = Date.now()
+    const drift = ahora - latido - 2000
+    if (drift > 1200) logBoot(`main BLOQUEADO ${drift} ms (el bucle no corrió)`)
+    latido = ahora
+  }, 2000).unref?.()
 }
 
 function showMainWindow() {
@@ -724,12 +737,20 @@ function javaPing(host, port, timeoutMs = 2500) {
     const net = require('node:net')
     const socket = net.createConnection({ host, port })
     let settled = false
+    // Timeout duro propio: el del socket solo salta si este considera que no
+    // hay actividad, y con una conexión que nunca se cierra ni llega a
+    // establecerse (Aternos u otros proxies) no llegaba a dispararse. Sin esta
+    // red, javaPing no resolvía NUNCA y `game:join` se quedaba esperando para
+    // siempre en "CONECTANDO…".
+    let hardStop = null
     const finish = (result) => {
       if (settled) return
       settled = true
+      if (hardStop) clearTimeout(hardStop)
       try { socket.destroy() } catch {}
       resolve(result)
     }
+    hardStop = setTimeout(() => finish({ online: false, edition: 'java' }), timeoutMs + 500)
 
     socket.setTimeout(timeoutMs, () => finish({ online: false, edition: 'java' }))
     socket.on('error', () => finish({ online: false, edition: 'java' }))
@@ -1022,10 +1043,32 @@ function minecraftBedrockInstalled() {
 // Un Instancia Java detrás de un proxy (Aternos) puede escuchar en un puerto que
 // no es el de Bedrock. El MOTD del proxy dice la dirección correcta:
 // "Connect to anne25.aternos.me:19132".
+// Red propia: aunque algún ping se quede colgado, la dirección sale en 6 s.
+// Antes un ping sin resolver dejaba game:join esperando para siempre.
 async function resolveBedrockAddress(host, port) {
+  let resuelto = false
+  return Promise.race([
+    resolveBedrockAddressInner(host, port).then((result) => {
+      resuelto = true
+      return result
+    }),
+    delay(6000).then(() => {
+      // Solo es noticia si la resolución sigue sin responder.
+      if (resuelto) return { host, port, redirected: false }
+      logBoot(`game:join resolve sin respuesta tras 6000 ms; se usa ${host}:${port} tal cual`)
+      return { host, port, redirected: false }
+    }),
+  ])
+}
+
+async function resolveBedrockAddressInner(host, port) {
+  const marca = Date.now()
   const direct = await raknetPing(host, port, 1500)
+  logBoot(`game:join raknet ${Date.now() - marca} ms online=${Boolean(direct && direct.online)} dormant=${Boolean(direct && direct.dormant)}`)
   if (direct && direct.online) return { host, port, redirected: false }
+  const marcaJava = Date.now()
   const java = await javaPing(host, port, 2500)
+  logBoot(`game:join java ${Date.now() - marcaJava} ms online=${Boolean(java && java.online)}`)
   if (java && java.online && java.motd) {
     // El MOTD viene con códigos de color de Minecraft (§7, §a...) intercalados.
     const cleanMotd = String(java.motd).replace(/§./g, '')
@@ -1060,42 +1103,93 @@ function minecraftAppId() {
   return MINECRAFT_APP_ID
 }
 
-/** Abre Minecraft Bedrock sin pasar por el protocolo minecraft://. */
+/** Abre Minecraft Bedrock sin pasar por el protocolo minecraft://.
+ *  Devuelve si el proceso llegó a arrancar: el error de `explorer.exe` llega
+ *  por el evento 'error' (no de forma síncrona), así que antes se respondía
+ *  "abierto" a ciegas y JUGAR esperaba el menú de un juego que nunca se abría. */
 function launchMinecraft() {
-  try {
-    spawn('explorer.exe', [`shell:AppsFolder\\${minecraftAppId()}`], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    }).unref()
-    return true
-  } catch (error) {
-    logBoot(`launchMinecraft: ${String(error && error.message)}`)
-    return false
-  }
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (ok) => {
+      if (!settled) {
+        settled = true
+        resolve(ok)
+      }
+    }
+    try {
+      const child = spawn('explorer.exe', [`shell:AppsFolder\\${minecraftAppId()}`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      child.on('spawn', () => done(true))
+      child.on('error', (error) => {
+        logBoot(`launchMinecraft: ${String(error && error.message)}`)
+        done(false)
+      })
+      child.unref()
+      // Si en 3 s no llega ningún evento, algo va mal: se asume que no arrancó
+      // (se envía el enlace igual) en vez de esperar el menú en balde.
+      setTimeout(() => done(false), 3000)
+    } catch (error) {
+      logBoot(`launchMinecraft: ${String(error && error.message)}`)
+      done(false)
+    }
+  })
 }
 
-/** Proceso del juego y si ya tiene ventana con título (menú cargando o listo). */
+/** Proceso del juego y si ya tiene ventana con título (menú cargando o listo).
+ *  Asíncrono a propósito: con spawnSync el proceso principal de Electron se
+ *  bloqueaba en cada consulta de tasklist, y con ello el launcher entero dejaba
+ *  de responder (ni pings ni toasts) mientras JUGAR estaba en "CONECTANDO…". */
 function minecraftState() {
-  try {
-    const result = spawnSync(
-      'tasklist',
-      ['/V', '/NH', '/FO', 'CSV', '/FI', 'IMAGENAME eq Minecraft.Windows.exe'],
-      { windowsHide: true, timeout: 15000, encoding: 'utf8' },
-    )
-    const line = String(result.stdout || '')
-      .split(/\r?\n/)
-      .find((row) => /Minecraft\.Windows\.exe/i.test(row))
-    if (!line) return { running: false, window: false }
-    const cells = line.match(/"([^"]*)"/g) || []
-    const title = String(cells[cells.length - 1] || '').replace(/^"|"$/g, '').trim()
-    const hasWindow = Boolean(title) && !/^n\/?a$/i.test(title)
-    return { running: true, window: hasWindow }
-  } catch (error) {
-    logBoot(`minecraftState: ${String(error && error.message)}`)
-    return { running: false, window: false }
-  }
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (state) => {
+      if (!settled) {
+        settled = true
+        resolve(state)
+      }
+    }
+    const parse = (stdout) => {
+      const line = String(stdout || '')
+        .split(/\r?\n/)
+        .find((row) => /Minecraft\.Windows\.exe/i.test(row))
+      if (!line) return { running: false, window: false }
+      const cells = line.match(/"([^"]*)"/g) || []
+      const title = String(cells[cells.length - 1] || '').replace(/^"|"$/g, '').trim()
+      return { running: true, window: Boolean(title) && !/^n\/?a$/i.test(title) }
+    }
+    try {
+      execFile(
+        'tasklist',
+        ['/V', '/NH', '/FO', 'CSV', '/FI', 'IMAGENAME eq Minecraft.Windows.exe'],
+        { windowsHide: true, timeout: 8000, encoding: 'utf8' },
+        (error, stdout) => {
+          try {
+            if (error && !stdout) throw error
+            finish(parse(stdout))
+          } catch (failure) {
+            logBoot(`minecraftState: ${String(failure && failure.message)}`)
+            finish({ running: false, window: false })
+          }
+        },
+      )
+    } catch (error) {
+      logBoot(`minecraftState: ${String(error && error.message)}`)
+      finish({ running: false, window: false })
+    }
+    // Red de seguridad: ni tasklist ni la espera del menú se quedan colgados.
+    setTimeout(() => finish({ running: false, window: false }), 9000)
+  })
 }
+
+// Si el juego no llega a aparecer, no se espera el menú: el propio enlace
+// minecraft:// lo abre. Sin estas salidas, un equipo donde el juego no arranca
+// se quedaba 90 s (o para siempre, si ShellExecute se bloqueaba) en
+// "CONECTANDO…" sin abrir nada.
+const MINECRAFT_START_TIMEOUT_MS = 15000
+const MINECRAFT_WINDOW_TIMEOUT_MS = 45000
 
 /** Espera a que el juego muestre su ventana y el menú se asiente: el aviso de
  *  "¿Quieres unirte a un servidor externo?" se pierde si llega mientras carga. */
@@ -1103,7 +1197,9 @@ async function waitForMinecraftMenu({ timeoutMs, alreadyRunning }) {
   const start = Date.now()
   let windowSeen = 0
   while (Date.now() - start < timeoutMs) {
-    const state = minecraftState()
+    const state = await minecraftState()
+    const elapsed = Date.now() - start
+    logBoot(`game:join espera ${Math.round(elapsed / 1000)} s running=${state.running} ventana=${state.window}`)
     if (state.window) {
       if (!windowSeen) {
         windowSeen = Date.now()
@@ -1112,6 +1208,12 @@ async function waitForMinecraftMenu({ timeoutMs, alreadyRunning }) {
       } else if (Date.now() - windowSeen >= 4000) {
         return true
       }
+    } else if (!alreadyRunning && !state.running && elapsed >= MINECRAFT_START_TIMEOUT_MS) {
+      logBoot(`game:join el juego no arrancó tras ${Math.round(elapsed / 1000)} s; se envía el enlace igual`)
+      return false
+    } else if (!alreadyRunning && state.running && elapsed >= MINECRAFT_WINDOW_TIMEOUT_MS) {
+      logBoot(`game:join el juego corre pero no muestra ventana tras ${Math.round(elapsed / 1000)} s; se envía el enlace igual`)
+      return false
     }
     await delay(1000)
   }
@@ -1119,16 +1221,22 @@ async function waitForMinecraftMenu({ timeoutMs, alreadyRunning }) {
 }
 
 /** Abre un enlace minecraft:// con ShellExecute (sin procesos externos:
- *  lanzar powershell/cmd desde una app sin firmar activa Smart App Control). */
+ *  lanzar powershell/cmd desde una app sin firmar activa Smart App Control).
+ *  ShellExecute puede quedarse esperando a Windows (manejador minecraft://
+ *  ausente o el aviso "necesitas una nueva app" por confirmar): se corta a los
+ *  5 s y el mismo enlace se reenvía con explorer.exe, que no bloquea. */
 async function openMinecraftUrl(url) {
-  try {
-    await shell.openExternal(url)
-    return true
-  } catch {}
+  const direct = await Promise.race([
+    shell.openExternal(url).then(() => true).catch(() => false),
+    delay(5000).then(() => false),
+  ])
+  if (direct) return true
   try {
     spawn('explorer.exe', [url], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    logBoot('openMinecraftUrl: ShellExecute no respondió; enlace reenviado con explorer.exe')
     return true
-  } catch {
+  } catch (error) {
+    logBoot(`openMinecraftUrl: ${String(error && error.message)}`)
     return false
   }
 }
@@ -1136,40 +1244,83 @@ async function openMinecraftUrl(url) {
 // El aviso "¿Quieres unirte a un servidor externo?" lo dibuja el propio juego y
 // lo confirma el jugador: no se simula ningún clic ni tecla.
 
-ipcMain.handle('game:join', async (_event, options = {}) => {
+// Red final: pase lo que pase, game:join responde y el botón JUGAR vuelve a
+// "JUGAR". Sin este tope, cualquier espera eterna (ShellExecute, tasklist, el
+// propio juego) se traducía en un invoke de IPC sin respuesta: el renderer
+// acababa tirando "reply was never sent" y el launcher se quedaba en
+// "CONECTANDO…" para siempre.
+const GAME_JOIN_MAX_MS = 120000
+
+async function runGameJoin(options = {}) {
   const host = String(options.ip || '').trim()
   const port = Number.parseInt(String(options.port || ''), 10) || 19132
   if (!host) return { ok: false, error: 'no-server' }
   if (port < 1 || port > 65535) return { ok: false, error: 'bad-port' }
-  if (!minecraftBedrockInstalled()) return { ok: false, error: 'not-installed' }
+  logBoot(`game:join inicio ${host}:${port}`)
+  try {
+    const paso = (etiqueta) => logBoot(`game:join paso ${etiqueta} (+${Date.now() - marcaInicio} ms)`)
+    const marcaInicio = Date.now()
+    const instalado = minecraftBedrockInstalled()
+    paso(`instalado=${instalado}`)
+    if (!instalado) {
+      logBoot('game:join no encontré Minecraft Bedrock')
+      return { ok: false, error: 'not-installed' }
+    }
 
-  const target = await resolveBedrockAddress(host, port)
-  // Enlace oficial de conexión: abre el aviso "¿Quieres unirte a un servidor
-  // externo?" dentro del juego y NO guarda el servidor en la lista. Se usan los
-  // argumentos documentados (serverUrl + serverPort).
-  const url = `minecraft://connect/?serverUrl=${encodeURIComponent(target.host)}&serverPort=${target.port}`
+    const target = await resolveBedrockAddress(host, port)
+    paso(`dirección ${target.host}:${target.port} redirigido=${target.redirected}`)
+    // Enlace oficial de conexión: abre el aviso "¿Quieres unirte a un servidor
+    // externo?" dentro del juego y NO guarda el servidor en la lista. Se usan los
+    // argumentos documentados (serverUrl + serverPort).
+    const url = `minecraft://connect/?serverUrl=${encodeURIComponent(target.host)}&serverPort=${target.port}`
 
-  // 1) Abrir el juego si está cerrado. 2) Esperar a que el menú esté listo.
-  // 3) Enviar el enlace una sola vez. Si el jugador cancela el aviso, no se
-  // vuelve a abrir hasta que pique JUGAR otra vez.
-  const before = minecraftState()
-  const started = !before.running
-  if (started && !launchMinecraft()) {
-    logBoot('game:join no se pudo lanzar Minecraft')
+    // 1) Abrir el juego si está cerrado. 2) Esperar a que el menú esté listo.
+    // 3) Enviar el enlace una sola vez. Si el jugador cancela el aviso, no se
+    // vuelve a abrir hasta que pique JUGAR otra vez.
+    const before = await minecraftState()
+    const started = !before.running
+    logBoot(`game:join juego en marcha=${before.running} ventana=${before.window}`)
+    // Mejor esfuerzo: si la AppID no abre el juego, se sigue adelante porque el
+    // propio enlace minecraft:// también lo lanza (antes se abortaba aquí y
+    // JUGAR se quedaba en "CONECTANDO…" sin llegar a enviar nada).
+    const launched = started ? await launchMinecraft() : true
+    logBoot(`game:join lanzado=${launched}`)
+    const ready = launched
+      ? await waitForMinecraftMenu({
+          timeoutMs: started ? 90000 : 8000,
+          alreadyRunning: !started,
+        })
+      : false
+    logBoot(`game:join ${target.host}:${target.port} abrió=${started} menúListo=${ready}`)
+    const sent = await openMinecraftUrl(url)
+    logBoot(`game:join ${target.host}:${target.port} enlaceEnviado=${sent}`)
+    if (!sent) {
+      logBoot('game:join el enlace de conexión no se pudo enviar')
+      return { ok: false, error: 'launch-failed' }
+    }
+
+    return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started, ready }
+  } catch (error) {
+    logBoot(`game:join EXC ${String((error && error.stack) || error)}`)
     return { ok: false, error: 'launch-failed' }
   }
-  const ready = await waitForMinecraftMenu({
-    timeoutMs: started ? 90000 : 8000,
-    alreadyRunning: !started,
-  })
-  logBoot(`game:join ${target.host}:${target.port} abrió=${started} menúListo=${ready}`)
-  const sent = await openMinecraftUrl(url)
-  if (!sent) {
-    logBoot('game:join el enlace de conexión no se pudo enviar')
-    return { ok: false, error: 'launch-failed' }
-  }
+}
 
-  return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started, ready }
+ipcMain.handle('game:join', (_event, options = {}) => {
+  let answered = false
+  return Promise.race([
+    runGameJoin(options).then((result) => {
+      answered = true
+      return result
+    }),
+    delay(GAME_JOIN_MAX_MS).then(() => {
+      // Solo es noticia si la llamada sigue sin responder: si ya se contestó,
+      // este timer tardío no debe escribir en el log ni tocar la respuesta.
+      if (answered) return { ok: false, error: 'timeout' }
+      logBoot(`game:join sin respuesta tras ${GAME_JOIN_MAX_MS / 1000} s; se responde timeout`)
+      return { ok: false, error: 'timeout' }
+    }),
+  ])
 })
 
 // --- Addons / packs de Instancia ---
