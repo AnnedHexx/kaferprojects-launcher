@@ -61,20 +61,6 @@ type EkoLauncherBridge = {
   }>
   getLocalSkin: (options: { xuid?: string }) => Promise<string | null>
   getAllLocalSkins?: () => Promise<{ xuid?: string; skin: string }[]>
-  installAddon?: (options: { url: string; name?: string; sha256?: string }) => Promise<{
-    ok: boolean
-    opened?: boolean
-    path?: string
-    restored?: boolean
-    error?: string
-  }>
-  installAddonFile?: (options: { name?: string; fileName?: string; data: ArrayBuffer }) => Promise<{
-    ok: boolean
-    opened?: boolean
-    path?: string
-    restored?: boolean
-    error?: string
-  }>
   /** Estado de la caché de packs de Minecraft (solo Android). */
   packCacheStatus?: () => Promise<{
     installed?: boolean
@@ -116,7 +102,6 @@ type EkoLauncherBridge = {
     sha256?: string
     data?: ArrayBuffer
   }) => Promise<{ ok?: boolean; opened?: boolean; path?: string; error?: string }>
-  revealAddon?: (filePath: string) => Promise<boolean>
   openExternal: (url: string) => Promise<boolean>
   minimizeWindow: () => void
   notify?: (payload: { title: string; body: string; icon?: string }) => void
