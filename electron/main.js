@@ -2,7 +2,6 @@ const { app, BrowserWindow, dialog, ipcMain, shell, screen, Tray, Menu, nativeIm
 const os = require('node:os')
 const fs = require('node:fs')
 const path = require('node:path')
-const zlib = require('node:zlib')
 const { spawn, execFile } = require('node:child_process')
 const { installTo } = require('./installer-core')
 const { DiscordPresence } = require('./discord-presence')
@@ -1191,6 +1190,18 @@ function minecraftState() {
 const MINECRAFT_START_TIMEOUT_MS = 15000
 const MINECRAFT_WINDOW_TIMEOUT_MS = 45000
 
+/** Espera a que el proceso del juego aparezca: confirma que fue el enlace
+ *  minecraft:// el que lo abrió (si en 12 s no aparece, no lo hizo). */
+async function waitForMinecraftProcess(timeoutMs) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const state = await minecraftState()
+    if (state.running) return true
+    await delay(700)
+  }
+  return false
+}
+
 /** Espera a que el juego muestre su ventana y el menú se asiente: el aviso de
  *  "¿Quieres unirte a un servidor externo?" se pierde si llega mientras carga. */
 async function waitForMinecraftMenu({ timeoutMs, alreadyRunning }) {
@@ -1274,32 +1285,48 @@ async function runGameJoin(options = {}) {
     // argumentos documentados (serverUrl + serverPort).
     const url = `minecraft://connect/?serverUrl=${encodeURIComponent(target.host)}&serverPort=${target.port}`
 
-    // 1) Abrir el juego si está cerrado. 2) Esperar a que el menú esté listo.
-    // 3) Enviar el enlace una sola vez. Si el jugador cancela el aviso, no se
-    // vuelve a abrir hasta que pique JUGAR otra vez.
+    // --- Entrar estilo móvil ---
+    // En móvil el deep link se envía primero y el juego arranca YA con la
+    // ventana "¿Quieres unirte a un servidor externo?". Aquí se hacía al
+    // revés: se lanzaba el juego y el enlace llegaba mientras cargaba, así que
+    // el juego se lo comía y el jugador entraba al menú sin aviso. Ahora el
+    // enlace va primero y solo se lanza por AppID si con él no arranca nada.
     const before = await minecraftState()
     const started = !before.running
     logBoot(`game:join juego en marcha=${before.running} ventana=${before.window}`)
-    // Mejor esfuerzo: si la AppID no abre el juego, se sigue adelante porque el
-    // propio enlace minecraft:// también lo lanza (antes se abortaba aquí y
-    // JUGAR se quedaba en "CONECTANDO…" sin llegar a enviar nada).
-    const launched = started ? await launchMinecraft() : true
-    logBoot(`game:join lanzado=${launched}`)
-    const ready = launched
-      ? await waitForMinecraftMenu({
-          timeoutMs: started ? 90000 : 8000,
-          alreadyRunning: !started,
-        })
-      : false
-    logBoot(`game:join ${target.host}:${target.port} abrió=${started} menúListo=${ready}`)
+
+    if (!started) {
+      // El juego ya está abierto: el aviso se dibuja en el menú, se envía ya.
+      const sentAbierto = await openMinecraftUrl(url)
+      logBoot(`game:join ${target.host}:${target.port} enlace al juego abierto=${sentAbierto}`)
+      if (!sentAbierto) return { ok: false, error: 'launch-failed' }
+      return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started: false, ready: true }
+    }
+
     const sent = await openMinecraftUrl(url)
-    logBoot(`game:join ${target.host}:${target.port} enlaceEnviado=${sent}`)
-    if (!sent) {
+    logBoot(`game:join ${target.host}:${target.port} enlace inicial enviado=${sent}`)
+    const arrancoPorEnlace = sent ? await waitForMinecraftProcess(12000) : false
+    if (arrancoPorEnlace) {
+      // El juego se abrió con el deep link: ya está entregado y se mostrará
+      // solo en cuanto termine de cargar. No se espera el menú aquí.
+      logBoot('game:join el juego arrancó con el enlace')
+      return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started: true, ready: true }
+    }
+
+    // El enlace no abrió nada (Windows sin manejador minecraft://): se lanza
+    // el juego por su AppID y se le reenvía el enlace cuando el menú está
+    // listo, que es el único momento en que lo registra.
+    logBoot('game:join el enlace no abrió el juego; se lanza por AppID')
+    const launched = await launchMinecraft()
+    const ready = await waitForMinecraftMenu({ timeoutMs: 45000, alreadyRunning: false })
+    const sentReintento = await openMinecraftUrl(url)
+    logBoot(`game:join reintento lanzado=${launched} menúListo=${ready} enlace=${sentReintento}`)
+    if (!sent && !sentReintento) {
       logBoot('game:join el enlace de conexión no se pudo enviar')
       return { ok: false, error: 'launch-failed' }
     }
 
-    return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started, ready }
+    return { ok: true, url, host: target.host, port: target.port, redirected: target.redirected, started: true, ready }
   } catch (error) {
     logBoot(`game:join EXC ${String((error && error.stack) || error)}`)
     return { ok: false, error: 'launch-failed' }
@@ -1321,231 +1348,6 @@ ipcMain.handle('game:join', (_event, options = {}) => {
       return { ok: false, error: 'timeout' }
     }),
   ])
-})
-
-// --- Addons / packs de Instancia ---
-// Los packs no se importan con el diálogo normal de Minecraft. Se dejan en la
-// misma caché que usa el cliente para los packs que descarga de un servidor
-// (com.mojang/resource_packs y behavior_packs), con su misma convención de
-// nombres: sin espacios y recortado a 10 caracteres. Así el juego los reconoce
-// sin abrir el importador, que dejaría al jugador ver y extraer el pack.
-const ADDON_EXTENSIONS = ['.mcaddon', '.mcpack', '.mcworld', '.mctemplate']
-
-const ZIP_EOCD = 0x06054b50
-const ZIP_CENTRAL = 0x02014b50
-const ZIP_LOCAL = 0x04034b50
-
-function addonFileName(name, url) {
-  const base = String(name || 'kafer-addon')
-    .replace(/[\\/:*?"<>|]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 60) || 'kafer-addon'
-  const clean = String(url || '').toLowerCase().split('?')[0].split('#')[0]
-  const ext = ADDON_EXTENSIONS.find((candidate) => clean.endsWith(candidate)) || '.mcaddon'
-  return `${base}${ext}`
-}
-
-/** Lee un ZIP en memoria (sin dependencias externas). */
-function readZipEntries(buffer) {
-  let eocd = -1
-  const min = Math.max(0, buffer.length - 65557)
-  for (let index = buffer.length - 22; index >= min; index--) {
-    if (buffer.readUInt32LE(index) === ZIP_EOCD) { eocd = index; break }
-  }
-  if (eocd < 0) throw new Error('invalid-zip')
-  const count = buffer.readUInt16LE(eocd + 10)
-  let offset = buffer.readUInt32LE(eocd + 16)
-  const entries = []
-  for (let index = 0; index < count; index++) {
-    if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== ZIP_CENTRAL) throw new Error('invalid-zip')
-    const method = buffer.readUInt16LE(offset + 10)
-    const compressedSize = buffer.readUInt32LE(offset + 20)
-    const nameLength = buffer.readUInt16LE(offset + 28)
-    const extraLength = buffer.readUInt16LE(offset + 30)
-    const commentLength = buffer.readUInt16LE(offset + 32)
-    const localOffset = buffer.readUInt32LE(offset + 42)
-    const name = buffer.toString('utf8', offset + 46, offset + 46 + nameLength)
-    offset += 46 + nameLength + extraLength + commentLength
-    if (name.endsWith('/')) continue
-    if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== ZIP_LOCAL) throw new Error('invalid-zip')
-    const localNameLength = buffer.readUInt16LE(localOffset + 26)
-    const localExtraLength = buffer.readUInt16LE(localOffset + 28)
-    const dataStart = localOffset + 30 + localNameLength + localExtraLength
-    const raw = buffer.subarray(dataStart, dataStart + compressedSize)
-    entries.push({
-      name: name.replace(/\\/g, '/'),
-      data: method === 0 ? raw : zlib.inflateRawSync(raw),
-    })
-  }
-  return entries
-}
-
-function safeRelativePath(name) {
-  const clean = String(name || '').replace(/\\/g, '/').replace(/^\/+/, '')
-  const parts = clean.split('/').filter((part) => part && part !== '.')
-  if (parts.some((part) => part === '..')) return null
-  return parts.join('/')
-}
-
-function extractPackEntries(entries, prefix, targetDir) {
-  const cleanPrefix = prefix ? `${prefix.replace(/\/+$/, '')}/` : ''
-  for (const entry of entries) {
-    if (cleanPrefix && !entry.name.startsWith(cleanPrefix)) continue
-    const relative = safeRelativePath(cleanPrefix ? entry.name.slice(cleanPrefix.length) : entry.name)
-    if (!relative) continue
-    const target = path.join(targetDir, relative)
-    if (target !== targetDir && !target.startsWith(targetDir + path.sep)) continue
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, entry.data)
-  }
-}
-
-// --- Caché interna de packs de servidor ("Datos en caché") ---
-// Cuando Bedrock descarga los packs de un servidor (CubeCraft, Hive, etc.) no
-// los deja en `games/com.mojang/resource_packs` (visible y copiable por el
-// jugador), sino en su caché interna de packs:
-//   %LOCALAPPDATA%\Temp\Minecraft Bedrock\minecraftpe\packcache\resource\<clave>\
-// Esa caché es la que el juego muestra en Ajustes > Almacenamiento como
-// "Datos en caché", y no aparece como pack seleccionable del jugador.
-// Estructura observada (creada por el propio juego):
-//   <clave>/manifest.json + archivos  (pack descargado del servidor)
-//   <clave>/RP/manifest.json + ...    (copia de un pack suelto al aplicarlo)
-//   <clave>/BP/...                    (parte de comportamiento, si la hay)
-function packCacheRoot() {
-  return path.join(os.tmpdir(), 'Minecraft Bedrock', 'minecraftpe', 'packcache', 'resource')
-}
-
-/** Clave estable por pack (uuid + versión), igual estilo que las carpetas del
- *  juego: base64 de 12 caracteres. Reinstalar la misma versión reemplaza la
- *  entrada en vez de duplicarla. */
-function packCacheKey(uuid, version) {
-  const digest = require('node:crypto')
-    .createHash('sha256')
-    .update(`${String(uuid || '')}_${Array.isArray(version) ? version.join('.') : String(version || '')}`)
-    .digest()
-  return digest.subarray(0, 8).toString('base64').replace(/\+/g, '-').replace(/\//g, '_')
-}
-
-/** Extrae un .mcaddon/.mcpack directo en la caché interna de packs de Bedrock
- *  ("Datos en caché"), como los que baja el juego de los servidores. */
-function installPackBuffer(buffer) {
-  const root = packCacheRoot()
-  try {
-    fs.mkdirSync(root, { recursive: true })
-  } catch (error) {
-    logBoot(`installPackBuffer: fallo creando caché ${String(error && error.message)}`)
-    return { ok: false, error: 'not-installed' }
-  }
-
-  const entries = readZipEntries(buffer)
-  const manifests = entries.filter((entry) => /(^|\/)manifest\.json$/i.test(entry.name))
-  if (manifests.length === 0) return { ok: false, error: 'invalid-pack' }
-
-  const installed = []
-
-  for (const manifestEntry of manifests) {
-    let manifest
-    try {
-      manifest = JSON.parse(manifestEntry.data.toString('utf8'))
-    } catch {
-      continue
-    }
-    const header = manifest?.header || {}
-    const types = Array.isArray(manifest?.modules)
-      ? manifest.modules.map((module) => String(module?.type || ''))
-      : []
-    const wantsResources = types.some((type) => type === 'resources' || type === 'client_data')
-    const wantsBehavior = types.some((type) => type === 'data' || type === 'script')
-    if (!wantsResources && !wantsBehavior) continue
-
-    const prefix = manifestEntry.name.slice(0, manifestEntry.name.length - 'manifest.json'.length)
-    const key = packCacheKey(header.uuid, header.version)
-
-    for (const folder of [wantsResources && 'RP', wantsBehavior && 'BP']) {
-      if (!folder) continue
-      const target = path.join(root, key, folder)
-      try {
-        fs.rmSync(target, { recursive: true, force: true })
-      } catch {}
-      fs.mkdirSync(target, { recursive: true })
-      extractPackEntries(entries, prefix, target)
-      installed.push(target)
-    }
-  }
-
-  if (installed.length === 0) return { ok: false, error: 'invalid-pack' }
-  return { ok: true, installed: true, cache: true, path: installed[0], paths: installed, root }
-}
-
-function isWorldFile(file) {
-  return /\.(mcworld|mctemplate)$/i.test(String(file || ''))
-}
-
-async function openWorldFile(file) {
-  const openError = await shell.openPath(file)
-  if (openError) return { ok: true, opened: false, path: file, error: openError }
-  return { ok: true, opened: true, path: file }
-}
-
-ipcMain.handle('addon:install', async (_event, options = {}) => {
-  const url = String(options.url || '').trim()
-  if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'bad-url' }
-  const targetDir = path.join(app.getPath('userData'), 'addons')
-  try {
-    fs.mkdirSync(targetDir, { recursive: true })
-    const file = path.join(targetDir, addonFileName(options.name, url))
-    const response = await net.fetch(url, { headers: { 'User-Agent': `KaferProjectsLauncher/${APP_VERSION}` } })
-    if (!response.ok) return { ok: false, error: `http-${response.status}` }
-    const buffer = Buffer.from(await response.arrayBuffer())
-    if (buffer.length === 0) return { ok: false, error: 'empty-file' }
-    if (options.sha256) {
-      const actual = require('node:crypto').createHash('sha256').update(buffer).digest('hex')
-      if (actual.toLowerCase() !== String(options.sha256).trim().toLowerCase()) {
-        return { ok: false, error: 'hash-mismatch' }
-      }
-    }
-    fs.writeFileSync(file, buffer)
-    if (isWorldFile(file)) return openWorldFile(file)
-    try {
-      return { ...installPackBuffer(buffer), cached: file }
-    } catch {
-      return { ok: false, error: 'invalid-pack', cached: file }
-    }
-  } catch (error) {
-    return { ok: false, error: String((error && error.message) || error) }
-  }
-})
-
-ipcMain.handle('addon:install-file', async (_event, options = {}) => {
-  try {
-    const data = options.data
-    if (!data) return { ok: false, error: 'no-data' }
-    const buffer = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(new Uint8Array(data))
-    if (buffer.length === 0) return { ok: false, error: 'empty-file' }
-    const targetDir = path.join(app.getPath('userData'), 'addons')
-    fs.mkdirSync(targetDir, { recursive: true })
-    const file = path.join(targetDir, addonFileName(options.name, options.fileName || ''))
-    fs.writeFileSync(file, buffer)
-    if (isWorldFile(file)) return openWorldFile(file)
-    try {
-      return { ...installPackBuffer(buffer), cached: file }
-    } catch {
-      return { ok: false, error: 'invalid-pack', cached: file }
-    }
-  } catch (error) {
-    return { ok: false, error: String((error && error.message) || error) }
-  }
-})
-
-ipcMain.handle('addon:reveal', async (_event, filePath) => {
-  try {
-    if (!filePath || !fs.existsSync(filePath)) return false
-    shell.showItemInFolder(filePath)
-    return true
-  } catch {
-    return false
-  }
 })
 
 // --- Aternos: estado del panel (jugadores con sesión de la propia cuenta) ---
