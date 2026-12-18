@@ -3,7 +3,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  FileArchive,
   ImagePlus,
   KeyRound,
   Link2,
@@ -11,19 +10,15 @@ import {
   Plus,
   Search,
   Server,
-  Trash2,
   Upload,
   Wand2,
   X,
 } from 'lucide-react'
-import type { CustomServer, ServerAddon } from '@/lib/servers'
-import { createAddonFileId, deleteAddonBlob, saveAddonFile } from '@/lib/addon-store'
+import type { CustomServer } from '@/lib/servers'
 import { useClosing } from '@/lib/use-closing'
 import { PlayProperties } from '@/components/play-customizer'
 import { type PlayButtonConfig, normalizePlayButton } from '@/lib/play-button'
 import { generateInstanceCode, isValidInstanceCode, normalizeInstanceCode } from '@/lib/instance-codes'
-
-const ADDON_EXTENSIONS = ['.mcaddon', '.mcpack']
 
 function readImage(file: File, onDone: (dataUrl: string) => void, onError: (message: string) => void) {
   if (!file.type.startsWith('image/')) {
@@ -34,19 +29,6 @@ function readImage(file: File, onDone: (dataUrl: string) => void, onError: (mess
   reader.onload = () => onDone(String(reader.result || ''))
   reader.onerror = () => onError('No se pudo leer la imagen.')
   reader.readAsDataURL(file)
-}
-
-export function formatBytes(bytes?: number): string {
-  const value = Number(bytes)
-  if (!Number.isFinite(value) || value <= 0) return '—'
-  if (value < 1024) return `${value} B`
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(0)} KB`
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function packName(fileName?: string, fallback?: string): string {
-  if (fileName) return fileName.replace(/\.(mcaddon|mcpack)$/i, '')
-  return fallback || 'Pack'
 }
 
 export function ServerAddModal({
@@ -86,14 +68,6 @@ export function ServerAddModal({
   const [button, setButton] = useState<PlayButtonConfig>(() => normalizePlayButton(initial?.button))
   const [showButtonEditor, setShowButtonEditor] = useState(false)
   const [description, setDescription] = useState(initial?.description || '')
-  const [packs, setPacks] = useState<ServerAddon[]>(() =>
-    Array.isArray(initial?.addons) && initial.addons.length > 0
-      ? initial.addons
-      : initial?.addon
-        ? [initial.addon]
-        : [],
-  )
-  const [packBusy, setPackBusy] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [scanResults, setScanResults] = useState<{ port: number; motd?: string; players?: number; maxPlayers?: number; version?: string; offline?: boolean }[] | null>(null)
   const [scanError, setScanError] = useState('')
@@ -102,11 +76,6 @@ export function ServerAddModal({
     .filter((entry) => entry !== String(initial?.code || '').toUpperCase())
   const [code, setCode] = useState(() => initial?.code || generateInstanceCode(taken))
   const [codeError, setCodeError] = useState('')
-
-  // Archivos que se han escrito en IndexedDB durante esta sesión del modal.
-  const createdFileIds = useRef<string[]>([])
-  // Packs eliminados que hay que borrar del almacén al guardar.
-  const removedFileIds = useRef<string[]>([])
 
   // Vista previa en vivo: mientras se edita, el botón JUGAR del menú usa este diseño.
   useEffect(() => {
@@ -136,68 +105,8 @@ export function ServerAddModal({
     setButtonColorHex(hex)
   }
 
-  function discardCreatedFiles() {
-    for (const id of createdFileIds.current) void deleteAddonBlob(id)
-    createdFileIds.current = []
-  }
-
   function handleClose() {
-    discardCreatedFiles()
     requestClose()
-  }
-
-  async function addPackFiles(files: FileList | null) {
-    if (!files || files.length === 0) return
-    setError('')
-    const accepted: File[] = []
-    for (const file of Array.from(files)) {
-      const lower = file.name.toLowerCase()
-      if (!ADDON_EXTENSIONS.some((extension) => lower.endsWith(extension))) {
-        setError(`"${file.name}" no es válido. Solo se aceptan .mcaddon y .mcpack.`)
-        continue
-      }
-      accepted.push(file)
-    }
-    if (accepted.length === 0) return
-
-    setPackBusy(true)
-    try {
-      const next: ServerAddon[] = []
-      for (const file of accepted) {
-        const id = createAddonFileId()
-        const size = await saveAddonFile(id, file)
-        createdFileIds.current.push(id)
-        next.push({
-          fileId: id,
-          fileName: file.name,
-          size,
-          name: packName(file.name),
-          version: '1',
-        })
-      }
-      setPacks((current) => [...current, ...next])
-    } catch (packError) {
-      setError(packError instanceof Error ? packError.message : 'No se pudieron guardar los packs.')
-    } finally {
-      setPackBusy(false)
-    }
-  }
-
-  function removePack(index: number) {
-    setPacks((current) => {
-      const pack = current[index]
-      if (!pack) return current
-      if (pack.fileId) {
-        const wasCreatedNow = createdFileIds.current.includes(pack.fileId)
-        if (wasCreatedNow) {
-          createdFileIds.current = createdFileIds.current.filter((id) => id !== pack.fileId)
-          void deleteAddonBlob(pack.fileId)
-        } else {
-          removedFileIds.current.push(pack.fileId)
-        }
-      }
-      return current.filter((_, position) => position !== index)
-    })
   }
 
   async function detectPort() {
@@ -251,10 +160,6 @@ export function ServerAddModal({
     }
     setCodeError('')
 
-    const cleanPacks = packs.filter((pack) => pack.fileId || pack.url)
-    for (const fileId of removedFileIds.current) void deleteAddonBlob(fileId)
-    createdFileIds.current = []
-
     const payload = {
       name: name.trim(),
       ip: ip.trim(),
@@ -265,8 +170,6 @@ export function ServerAddModal({
       description: description.trim(),
       buttonColor: buttonColor.toLowerCase(),
       button,
-      addons: cleanPacks,
-      addon: cleanPacks[0],
       code: finalCode,
       private: true,
     }
@@ -310,7 +213,7 @@ export function ServerAddModal({
             <p>
               {editing
                 ? `${initial?.name} · los cambios se guardan al confirmar`
-                : 'Rellena los datos de conexión y, si quieres, añade packs.'}
+                : 'Rellena los datos de conexión y guarda cuando quieras.'}
             </p>
           </div>
           <button className="modal-close instance-close" onClick={handleClose} aria-label="Cerrar">
@@ -543,62 +446,6 @@ export function ServerAddModal({
             </div>
           </section>
           )}
-
-          <section className="instance-section instance-packs">
-            <header className="instance-section-head">
-              <FileArchive />
-              <div>
-                <strong>Packs de la instancia</strong>
-                <span>Opcional · .mcaddon y .mcpack · varios permitidos</span>
-              </div>
-            </header>
-
-            {packs.length > 0 && (
-              <ul className="pack-list">
-                {packs.map((pack, index) => (
-                  <li key={`${pack.fileId || pack.url}-${index}`} className="pack-item">
-                    <FileArchive />
-                    <div className="pack-item-text">
-                      <strong title={pack.fileName || pack.name}>{pack.fileName || pack.name || 'Pack'}</strong>
-                      <span>{formatBytes(pack.size)}</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="pack-item-remove"
-                      onClick={() => removePack(index)}
-                      aria-label={`Quitar ${pack.fileName || pack.name || 'pack'}`}
-                      title="Quitar pack"
-                    >
-                      <Trash2 />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            <label className="pack-add">
-              <Plus />
-              <div>
-                <strong>{packBusy ? 'Guardando packs…' : 'Añadir pack'}</strong>
-                <span>Solo .mcaddon o .mcpack · sin límite de tamaño</span>
-              </div>
-              <input
-                type="file"
-                accept=".mcaddon,.mcpack"
-                multiple
-                hidden
-                disabled={packBusy}
-                onChange={(event) => {
-                  void addPackFiles(event.target.files)
-                  event.target.value = ''
-                }}
-              />
-            </label>
-
-            <p className="server-addon-hint">
-              El botón JUGAR se convierte en DESCARGAR hasta que el jugador tenga todos los packs instalados.
-            </p>
-          </section>
 
           {error && <p className="settings-error">{error}</p>}
         </div>
