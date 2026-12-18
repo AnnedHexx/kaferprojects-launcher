@@ -1,10 +1,10 @@
 'use client'
 
-import { isAndroidPlatform, subscribeToPlatform } from '@/lib/android-bridge'
+import { isAndroidPlatform } from '@/lib/android-bridge'
 import { trackJoin, trackLogin } from '@/lib/telemetry'
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
-import { ArrowDown, ArrowUp, Ban, Download, Gamepad2, Pin, Play, Plus, Settings, Shield, Users, Wand2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Ban, Gamepad2, Pin, Play, Plus, Settings, Shield, Users, Wand2, X } from 'lucide-react'
 import { AccessScreen, AuthProfile } from '@/components/access'
 import { AdminPanel } from '@/components/admin-panel'
 import { ProfileModal } from '@/components/profile-modal'
@@ -38,18 +38,14 @@ import {
 import { loadFriends } from '@/lib/social-store'
 import { ensureJoinedAt, getProfile, mergeCloudProfiles, saveProfile } from '@/lib/profiles'
 import { publishLocalSkins } from '@/lib/skins'
-import { deleteAddonBlob, loadAddonBlob } from '@/lib/addon-store'
-import { uploadPack } from '@/lib/pack-cloud'
+import { deleteAddonBlob } from '@/lib/addon-store'
 import {
   CustomServer,
   type ServerAddon,
-  addonVersion,
   clearJoinedServers,
-  isAddonInstalled,
   loadCustomServers,
   loadJoinedServerIds,
   lockServerVault,
-  markAddonInstalled,
   normalizeServers,
   saveCustomServers,
   saveJoinedServerIds,
@@ -406,10 +402,10 @@ export default function Page() {
   const [playing, setPlaying] = useState<string | null>(null)
   const [toast, setToast] = useState<{ id: number; message: string; kind: 'error' | 'info' } | null>(null)
   const [joining, setJoining] = useState(false)
-  // Android: los packs los descarga Minecraft al entrar. PC: se instalan solos.
-  const [androidUI, setAndroidUI] = useState(isAndroidPlatform)
-  const [addonBusy, setAddonBusy] = useState(false)
-  const [addonTick, setAddonTick] = useState(0)
+  // Guardia síncrona del doble clic: el estado `joining` llega tarde tras los
+  // awaits (sondeo de red), así que sin este ref dos pulsaciones seguidas
+  // podían lanzar dos partidas.
+  const joiningRef = useRef(false)
   const [profile, setProfile] = useState<AuthProfile>({ gamertag: '', email: '', isAdmin: false })
   // XUID de la cuenta para los baneos: el login es local y no guarda uno, así
   // que un baneo hecho solo por XUID no podía coincidir nunca.
@@ -501,22 +497,6 @@ export default function Page() {
       ? buttonDraft
       : buttonPreview?.config ?? playButtonForServer(server)
   const activeButtonFallback = buttonPreview?.fallbackColor ?? server?.buttonColor
-  // Packs: solo el launcher de PC los instala en la caché de Minecraft.
-  const serverPackList = server ? serverAddons(server) : []
-  const addonReady = useMemo(() => {
-    if (!server) return true
-    const packs = serverAddons(server)
-    if (packs.length === 0) return true
-    return isAddonInstalled(server.id, addonVersion(server))
-  }, [server, addonTick])
-  // Faltan packs (instancia nueva o packs actualizados): hay que pulsar DESCARGAR.
-  const needsAddon = !androidUI && serverPackList.length > 0 && !addonReady
-
-  useEffect(() => {
-    const sync = () => setAndroidUI(isAndroidPlatform())
-    sync()
-    return subscribeToPlatform(sync)
-  }, [])
 
   // El panel permite banear solo por XUID, pero el login local no guarda el
   // XUID de la cuenta: sin resolverlo, ese baneo no podía coincidir nunca. Se
@@ -599,7 +579,7 @@ export default function Page() {
   /** Publica instancias y las mantiene en cola hasta que la nube confirma. */
   async function publishInstances(list: CustomServer[]): Promise<AdminConfig> {
     rememberPendingInstances(list)
-    const config = await publishShared(await withCloudPacks(list))
+    const config = await publishShared(list)
     const done = new Set(list.map((entry) => entry.id))
     pendingInstancesRef.current = pendingInstancesRef.current.filter((entry) => !done.has(entry.id))
     savePendingInstances(pendingInstancesRef.current)
@@ -692,17 +672,8 @@ export default function Page() {
       // `undefined` = nadie leyó la nube aún; `null` = la lectura falló.
       const known = cloud === undefined ? await fetchFreshConfig().catch(() => null) : cloud
       const pending = pendingPublicInstances(local, normalizeServers((known || loadCachedConfig()).instances))
-      // Instancias cuyos packs solo viven en este equipo: se suben y se
-      // republican para que el resto de dispositivos los baje solo.
-      const needsUpload = local.filter((entry) =>
-        serverAddons(entry).some((pack) => pack.fileId && !pack.url),
-      )
-      const publishList = [
-        ...pending,
-        ...needsUpload.filter((entry) => !pending.some((item) => item.id === entry.id)),
-      ]
-      if (publishList.length === 0) return
-      const config = await publishInstances(publishList)
+      if (pending.length === 0) return
+      const config = await publishInstances(pending)
       setRemoteConfig(config)
       saveCachedConfig(config)
     } catch (error) {
@@ -831,39 +802,6 @@ export default function Page() {
    * Persiste la lista combinada: lo personal al baúl de este equipo y lo
    * compartido a la nube (con actualización optimista de la vista).
    */
-  // Packs ya subidos en esta sesión: evita resubir en cada guardado.
-  const packedCloudRef = useRef<Set<string>>(new Set())
-
-  /**
-   * Sube al relay los packs que aún son solo de este dispositivo y devuelve la
-   * lista con su URL, para que la instancia los lleve consigo a todos lados.
-   */
-  async function withCloudPacks(list: CustomServer[]): Promise<CustomServer[]> {
-    if (!isRelayEnabled()) return list
-    return Promise.all(
-      list.map(async (entry) => {
-        const packs = serverAddons(entry)
-        const pending = packs.some((pack) => pack.fileId && !pack.url && !packedCloudRef.current.has(pack.fileId))
-        if (!pending) return entry
-        const next = await Promise.all(
-          packs.map(async (pack) => {
-            const fileId = pack.fileId
-            if (!fileId || pack.url || packedCloudRef.current.has(fileId)) return pack
-            const blob = await loadAddonBlob(fileId).catch(() => null)
-            if (!blob || blob.size === 0) return pack
-            try {
-              const remote = await uploadPack(blob, pack.fileName || `${pack.name || 'pack'}.mcaddon`)
-              packedCloudRef.current.add(fileId)
-              return { ...pack, url: remote.url, sha256: remote.sha256, size: remote.size || pack.size }
-            } catch {
-              return pack
-            }
-          }),
-        )
-        return { ...entry, addons: next, addon: next[0] ?? entry.addon }
-      }),
-    )
-  }
 
   function commitServers(nextMerged: CustomServer[], changedIds: Set<string>): boolean {
     const now = new Date().toISOString()
@@ -1418,6 +1356,9 @@ export default function Page() {
   }
 
   async function joinServer(id: string, options: { fresh?: boolean } = {}) {
+    // Guardia de doble clic: `joining` (estado React) llega tarde tras los
+    // awaits, así que se comprueba un ref síncrono antes de tocar la red.
+    if (joiningRef.current) return
     const target = allServers.find((item) => item.id === id)
     if (!target) return
     trackJoin('intento', { instancia: target.name })
@@ -1426,12 +1367,6 @@ export default function Page() {
       showToast('Esta instancia está marcada como no disponible.')
       return
     }
-    // PC: los packs se bajan con el botón DESCARGAR antes de entrar.
-    if (!androidUI && serverAddons(target).length > 0 && !isAddonInstalled(target.id, addonVersion(target))) {
-      showToast('Primero descarga los packs de la instancia con el botón DESCARGAR.', 'info')
-      return
-    }
-    if (joining) return
 
     // Aviso inmediato: si el último sondeo ya confirmó que está apagado, se
     // muestra al instante sin esperar otra consulta de red.
@@ -1442,34 +1377,35 @@ export default function Page() {
       return
     }
 
-    // Si el caché decía que estaba encendido, se confirma al pulsar: solo se
-    // bloquea si el servidor contesta que está apagado (`definitive`). Un
-    // sondeo perdido no bloquea, porque puede estar arriba.
-    const freshPing = await window.ekoLauncher?.pingServer?.({
-      ip: target.ip || '',
-      port: target.port || 19132,
-    })
-    if (freshPing && freshPing.online === false && freshPing.definitive) {
-      trackJoin('bloqueado: instancia offline', { instancia: target.name })
-      showToast('Esta instancia se encuentra offline.')
-      return
-    }
-
-    // Android: si el usuario prefiere entrar a mano, solo se copia la IP en vez de abrir el juego.
-    if (isAndroidPlatform() && settings.androidOpenGameOnJoin === false) {
-      const address = `${target.ip || ''}:${target.port || 19132}`
-      try {
-        await navigator.clipboard.writeText(address)
-        showToast(`IP copiada: ${address}`, 'info')
-      } catch {
-        showToast(`IP de la instancia: ${address}`, 'info')
-      }
-      return
-    }
-
-    setJoining(true)
-    trackJoin('lanzando juego', { instancia: target.name, host: target.ip, port: target.port })
+    joiningRef.current = true
     try {
+      // Si el caché decía que estaba encendido, se confirma al pulsar: solo se
+      // bloquea si el servidor contesta que está apagado (`definitive`). Un
+      // sondeo perdido no bloquea, porque puede estar arriba.
+      const freshPing = await window.ekoLauncher?.pingServer?.({
+        ip: target.ip || '',
+        port: target.port || 19132,
+      })
+      if (freshPing && freshPing.online === false && freshPing.definitive) {
+        trackJoin('bloqueado: instancia offline', { instancia: target.name })
+        showToast('Esta instancia se encuentra offline.')
+        return
+      }
+
+      // Android: si el usuario prefiere entrar a mano, solo se copia la IP en vez de abrir el juego.
+      if (isAndroidPlatform() && settings.androidOpenGameOnJoin === false) {
+        const address = `${target.ip || ''}:${target.port || 19132}`
+        try {
+          await navigator.clipboard.writeText(address)
+          showToast(`IP copiada: ${address}`, 'info')
+        } catch {
+          showToast(`IP de la instancia: ${address}`, 'info')
+        }
+        return
+      }
+
+      setJoining(true)
+      trackJoin('lanzando juego', { instancia: target.name, host: target.ip, port: target.port })
       const result = await window.ekoLauncher?.joinGame?.({ ip: target.ip || '', port: target.port || 19132 })
       if (!result?.ok) {
         if (result?.error === 'not-installed') {
@@ -1493,104 +1429,14 @@ export default function Page() {
       setPlaying(target.name)
       setShowServers(false)
       if (settings.minimizeOnPlay) window.ekoLauncher?.minimizeWindow?.()
+    } catch (joinError) {
+      // Sin catch, un fallo inesperado dejaba el botón en CONECTANDO… para
+      // siempre y el error moría como promesa sin manejar.
+      trackJoin('error: excepción al entrar', { instancia: target.name })
+      showToast('No se pudo abrir Minecraft. Inténtalo otra vez.')
     } finally {
+      joiningRef.current = false
       setJoining(false)
-    }
-  }
-
-  /**
-   * PC: baja el pack de la instancia y lo deja en la caché de Minecraft sin
-   * pedir archivos al usuario. Con "quiet" no muestra ningún aviso.
-   */
-  async function installServerAddon(
-    targetArg: LauncherServer | null = server,
-    options: { quiet?: boolean } = {},
-  ): Promise<boolean> {
-    const target = targetArg
-    const quiet = options.quiet === true
-    const say = (message: string, kind?: 'error' | 'info') => {
-      if (!quiet) showToast(message, kind)
-    }
-    if (!target || addonBusy) return false
-    const packs = serverAddons(target)
-    if (packs.length === 0) return true
-    setAddonBusy(true)
-    try {
-      const version = addonVersion(target)
-      const bridge = window.ekoLauncher
-      let installed = 0
-      let failed = false
-
-      for (const addon of packs) {
-        let result: { ok: boolean; opened?: boolean; path?: string; restored?: boolean; error?: string } | undefined
-
-        // Copia local (el equipo donde se añadió) o copia en la nube de la
-        // instancia; en ambos casos la app instala sin pedir archivos.
-        const localBlob = addon.fileId ? await loadAddonBlob(addon.fileId).catch(() => null) : null
-        const local = localBlob && localBlob.size > 0 ? localBlob : null
-
-        if (local) {
-          if (!bridge?.installAddonFile) return false
-          const data = await local.arrayBuffer()
-          result = await bridge.installAddonFile({
-            name: addon.name || target.name,
-            fileName: addon.fileName || 'pack.mcaddon',
-            data,
-          })
-        } else if (addon.url) {
-          if (!bridge?.installAddon) return false
-          result = await bridge.installAddon({
-            url: addon.url,
-            name: addon.name || target.name,
-            sha256: addon.sha256,
-          })
-        } else {
-          // Pack sin copia en la nube: se omite, no se le pide nada al usuario.
-          continue
-        }
-
-        if (!result?.ok) {
-          failed = true
-          const code = String(result?.error || '')
-          if (code === 'not-installed') {
-            say('No encontré Minecraft Bedrock instalado en este equipo.')
-          } else if (code === 'hash-mismatch') {
-            say('El pack descargado no coincide con la firma esperada.')
-          } else if (code === 'invalid-pack') {
-            say('El pack no tiene un manifest de Minecraft válido.')
-          } else if (code === 'bad-url') {
-            say('El enlace del pack no es válido.')
-          } else if (code.startsWith('http-')) {
-            say(`La instancia del pack respondió ${code.replace('http-', 'HTTP ')}.`)
-          } else {
-            say(code || 'No se pudo instalar el pack de la instancia.')
-          }
-          break
-        }
-        if (result.opened === false) {
-          failed = true
-          break
-        }
-        installed += 1
-      }
-
-      if (failed || installed === 0) return false
-      markAddonInstalled(target.id, version)
-      setAddonTick((value) => value + 1)
-      if (!quiet) {
-        showToast(
-          installed > 1
-            ? `${installed} packs instalados. Ya puedes entrar con JUGAR.`
-            : 'Pack instalado. Ya puedes entrar con JUGAR.',
-          'info',
-        )
-      }
-      return true
-    } catch (installError) {
-      say(installError instanceof Error ? installError.message : 'No se pudo instalar el pack de la instancia.')
-      return false
-    } finally {
-      setAddonBusy(false)
     }
   }
 
@@ -1863,9 +1709,9 @@ export default function Page() {
           <button
             className={playButtonClassName(
               activeButton,
-              `${joining || addonBusy ? 'is-joining' : ''} ${needsAddon ? 'is-download' : ''} ${playEditMode ? 'is-editing' : ''}`,
+              `${joining ? 'is-joining' : ''} ${playEditMode ? 'is-editing' : ''}`,
             )}
-            disabled={joining || addonBusy}
+            disabled={joining}
             style={playButtonStyle(activeButton, activeButtonFallback)}
             onPointerDown={(event) => {
               if (!playEditMode) return
@@ -1919,30 +1765,12 @@ export default function Page() {
                 setNoInstanceNotice(Date.now())
                 return
               }
-              if (needsAddon) {
-                void installServerAddon()
-                return
-              }
               void joinServer(server.id)
             }}
-            title={
-              !server
-                ? 'Selecciona una instancia'
-                : needsAddon
-                  ? `Descargar el pack de ${server.name}`
-                  : `Jugar en ${server.name}`
-            }
+            title={!server ? 'Selecciona una instancia' : `Jugar en ${server.name}`}
           >
             <PlayButtonFace config={activeButton} fallbackColor={activeButtonFallback}>
-              {addonBusy ? (
-                <>
-                  <Download /> DESCARGANDO…
-                </>
-              ) : needsAddon ? (
-                <>
-                  <Download /> DESCARGAR
-                </>
-              ) : joining ? (
+              {joining ? (
                 <>
                   <Play /> CONECTANDO…
                 </>
