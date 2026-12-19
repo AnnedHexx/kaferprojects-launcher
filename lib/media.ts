@@ -23,6 +23,10 @@ function loadImage(src: string): Promise<HTMLImageElement> {
  * Prepara una imagen del dispositivo para guardarla en localStorage:
  * valida el tipo y el tamaño, y reduce las imágenes grandes conservando
  * los GIF animados tal cual.
+ *
+ * El tope no es estético: el relay recorta a 3.000.000 caracteres lo que
+ * suba, y un data URL cortado no se puede decodificar (el fondo "desaparece").
+ * Con 900 KB el data URL se queda en ~1,2 M de caracteres, muy por debajo.
  */
 export async function prepareImage(file: File, maxBytes = 900 * 1024): Promise<string> {
   if (!file.type.startsWith('image/')) {
@@ -44,8 +48,15 @@ export async function prepareImage(file: File, maxBytes = 900 * 1024): Promise<s
   const context = canvas.getContext('2d')
   if (!context) return raw
   context.drawImage(image, 0, 0, canvas.width, canvas.height)
-  const compressed = canvas.toDataURL('image/jpeg', 0.82)
-  return compressed.length > maxBytes ? canvas.toDataURL('image/jpeg', 0.62) : compressed
+  // Se respeta el formato de origen para no perder la transparencia de un PNG
+  // (JPEG rellena el alfa con negro y el icono saldría cuadrado y negro).
+  const mime = file.type === 'image/png' || file.type === 'image/webp' ? file.type : 'image/jpeg'
+  let compressed = canvas.toDataURL(mime, 0.82)
+  if (compressed.length > maxBytes) compressed = canvas.toDataURL(mime, 0.62)
+  // PNG/WEBP sin calidad útil: si aún así pasa del tope, se cae a JPEG para
+  // garantizar que la imagen que llegue al relay quepa entera.
+  if (compressed.length > maxBytes) compressed = canvas.toDataURL('image/jpeg', 0.62)
+  return compressed
 }
 
 export function readVideoFile(file: File): Promise<string> {
