@@ -47,7 +47,10 @@ const STAFF_FALLBACK_TTL = 15_000
 // Los banners/iconos de las instancias viajan dentro del JSON y pueden pesar
 // varios MB (base64). El límite anterior de 96 KB hacía que publicar o editar
 // esas instancias fallara con 413 y el cliente se quedara sin sincronizar.
-const MAX_BODY = 8 * 1024 * 1024
+// Cuerpo máximo de una publicación. Con las imágenes fuera del JSON los
+// payloads son pequeños; el tope solo cubre el peor caso (data URLs de
+// 400k-3M que no se pudieron subir por estar sin conexión).
+const MAX_BODY = 16 * 1024 * 1024
 // Tope por imagen (banner, icono o fondo) en caracteres del data URL.
 const MAX_MEDIA = 3_000_000
 const LIMITS = { accounts: 1000, profiles: 1000, instances: 300, usedBy: 500, skins: 250 }
@@ -60,9 +63,11 @@ const GITHUB_HEADERS = {
   'User-Agent': 'KaferProjects-Relay',
 }
 const TOMBSTONE_TTL = 30 * 24 * 60 * 60 * 1000
-// Imágenes de rich presence (icono de instancia). Se queda por debajo del tope
-// de assets externos de Discord y de lo que sube un icono normal (~200 KB).
-const MAX_IMAGE = 1_500_000
+// Imágenes de instancia (icono/banner/fondo) guardadas FUERA del documento:
+// en KV, por hash, con caché permanente. El tope es el de un valor de KV
+// (25 MB): así un render a calidad completa entra entero y en el JSON solo
+// viaje su URL (que es lo que el relay recorta a MAX_MEDIA).
+const MAX_IMAGE = 24 * 1024 * 1024
 
 /** Tipo real de la imagen por sus primeros bytes (nada de confiar en el nombre). */
 function imageType(bytes) {
@@ -103,6 +108,19 @@ function json(body, status = 200) {
 }
 
 const text = (value, max = 200) => String(value ?? '').trim().slice(0, max)
+// Un data URL más largo que el tope NO se guarda cortado: un trozo de imagen
+// no se decodifica y el cliente pinta el fondo vacío (el "fondo que
+// desaparece"). Si la imagen no cabe, se conserva la copia anterior siempre
+// que fuera válida; si no la hay, el campo se descarta entero.
+const isMediaValid = (value) => {
+  const raw = String(value ?? '').trim()
+  return raw.length > 0 && raw.length < MAX_MEDIA
+}
+const mediaOrKeep = (value, previousValue) => {
+  const raw = String(value ?? '').trim()
+  if (raw.length < MAX_MEDIA) return raw
+  return isMediaValid(previousValue) ? String(previousValue).trim() : ''
+}
 const int = (value, min, max, fallback) => {
   const n = Math.floor(Number(value))
   if (!Number.isFinite(n)) return fallback
@@ -654,22 +672,23 @@ async function syncStaffIntoDoc(env, admins, bans) {
   } catch {}
 }
 
-function cleanInstance(raw) {
+function cleanInstance(raw, previous) {
   if (!raw || typeof raw !== 'object') return null
   const id = text(raw.id, 80)
   const name = text(raw.name, 64)
   const ip = text(raw.ip, 255)
   if (!id || !name || !ip) return null
+  const prev = previous && typeof previous === 'object' ? previous : null
   const inst = {
     id,
     name,
     ip,
     port: text(raw.port, 8) || '19132',
-    banner: text(raw.banner, MAX_MEDIA),
-    icon: text(raw.icon, MAX_MEDIA),
+    banner: mediaOrKeep(raw.banner, prev?.banner),
+    icon: mediaOrKeep(raw.icon, prev?.icon),
   }
   const description = text(raw.description, 500)
-  const background = text(raw.background, MAX_MEDIA)
+  const background = mediaOrKeep(raw.background, prev?.background)
   const createdBy = text(raw.createdBy, 32)
   if (description) inst.description = description
   if (background) inst.background = background
@@ -767,7 +786,8 @@ function opProfiles(doc, body) {
 
 function opInstances(doc, body) {
   const list = Array.isArray(body.instances) ? body.instances.slice(0, 50) : []
-  const incoming = list.map(cleanInstance).filter(Boolean)
+  const previous = new Map((doc.instances || []).map((entry) => [entry.id, entry]))
+  const incoming = list.map((raw) => cleanInstance(raw, previous.get(raw?.id))).filter(Boolean)
   if (incoming.length === 0) return null
   const before = JSON.stringify(doc.instances)
   const instances = mergeInstances(incoming, doc.instances)
