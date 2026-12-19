@@ -67,6 +67,7 @@ import {
 } from '@/lib/remote-config'
 import { resolveXuid } from '@/lib/microsoft-auth'
 import { isCloudWritable, isRelayEnabled, relayPost } from '@/lib/relay'
+import { offloadInstanceImages } from '@/lib/cloud-image'
 import { decryptJson, encryptJson } from '@/lib/secure-crypto'
 import {
   type PlayButtonConfig,
@@ -121,6 +122,66 @@ function savePendingInstances(list: CustomServer[]) {
     if (list.length === 0) window.localStorage.removeItem(pendingInstancesKey)
     else window.localStorage.setItem(pendingInstancesKey, JSON.stringify(list))
   } catch {}
+}
+
+/** Tope de imagen que admite el relay (MAX_MEDIA en relay/worker.js). */
+const CLOUD_MEDIA_MAX = 3_000_000
+
+function isTruncatedMedia(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= CLOUD_MEDIA_MAX
+}
+
+/**
+ * Repara un documento que viene de la nube antes de aplicarlo al estado.
+ *
+ * El relay recorta a 3 M de caracteres las imágenes: un data URL cortado no
+ * se decodifica y el fondo "desaparece" aunque el campo siga existiendo. Cada
+ * imagen cortada se sustituye por la última copia buena conocida (estado
+ * actual, baúl local o cola pendiente); si no la hay, se quita para no pintar
+ * un trozo roto. También se recupera una imagen que la nube no trae mientras
+ * la copia local no sea más vieja que la de la nube (así una borración hecha
+ * en otro equipo no resucita).
+ */
+function healCloudMedia(config: AdminConfig, sources: CustomServer[][]): AdminConfig {
+  const list = Array.isArray(config.instances) ? config.instances : []
+  if (list.length === 0) return config
+  const byId = new Map<string, CustomServer>()
+  for (const source of sources) {
+    for (const entry of source) {
+      if (entry?.id && !byId.has(entry.id)) byId.set(entry.id, entry)
+    }
+  }
+  const fields = ['background', 'banner', 'icon'] as const
+  let changed = false
+  const instances = list.map((entry) => {
+    if (!entry) return entry
+    const local = byId.get(entry.id)
+    if (!local) return entry
+    const cloudAt = Date.parse(entry.updatedAt || '') || 0
+    const localAt = Date.parse(local.updatedAt || '') || 0
+    const next: CustomServer = { ...entry }
+    let touched = false
+    for (const field of fields) {
+      const cloudValue = next[field]
+      const cloudBroken = isTruncatedMedia(cloudValue)
+      const cloudMissing = typeof cloudValue !== 'string' || cloudValue === ''
+      const localValue = local[field]
+      const localGood = typeof localValue === 'string' && localValue !== '' && !isTruncatedMedia(localValue)
+      if (cloudBroken) {
+        // Cortado: solo sirve una copia buena; el trozo se descarta.
+        if (localGood) next[field] = localValue
+        else delete next[field]
+        touched = true
+      } else if (cloudMissing && localGood && localAt >= cloudAt) {
+        // La nube no trae la imagen y la local es igual de reciente: se usa.
+        next[field] = localValue
+        touched = true
+      }
+    }
+    if (touched) changed = true
+    return touched ? next : entry
+  })
+  return changed ? { ...config, instances } : config
 }
 
 // Abre enlaces fuera del launcher. En Electron pasa por el proceso principal
@@ -425,6 +486,12 @@ export default function Page() {
     const staff = loadCachedStaff()
     return staff ? { ...cached, admins: staff.admins, bans: staff.bans } : cached
   })
+  // Copia del estado para poder reparar imágenes dentro de funciones async sin
+  // capturar una lista vieja del render.
+  const remoteConfigRef = useRef(remoteConfig)
+  useEffect(() => {
+    remoteConfigRef.current = remoteConfig
+  }, [remoteConfig])
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; server: LauncherServer } | null>(null)
   // Baúl cifrado de instancias privadas: clave/cuenta para sincronizarlo.
   const vaultKeyRef = useRef<CryptoKey | null>(null)
@@ -591,6 +658,21 @@ export default function Page() {
  * ya pasó la espera (30 s, 60 s, 120 s… hasta 5 min). Un error permanente se
  * descarta: insistir con un banner de varios MB no arregla nada y gasta datos.
  */
+  /**
+   * Aplica un documento que viene de la nube al estado, reparando antes las
+   * imágenes que el relay pudo cortar (ver `healCloudMedia`): sin esto, un
+   * background truncado sustituiría a la copia buena y "desaparecía".
+   */
+  function applyCloudConfig(config: AdminConfig): AdminConfig {
+    const healed = healCloudMedia(config, [
+      remoteConfigRef.current.instances || [],
+      customServersRef.current,
+      pendingInstancesRef.current,
+    ])
+    setRemoteConfig(healed)
+    return healed
+  }
+
   async function flushPendingInstances() {
     if (!isAdmin || !isCloudWritable()) return
     const pending = pendingInstancesRef.current
@@ -604,8 +686,7 @@ export default function Page() {
       const config = await publishInstances(pending)
       pendingFlushRef.current = { failures: 0, nextAt: 0 }
       pendingNoticeRef.current = ''
-      setRemoteConfig(config)
-      saveCachedConfig(config)
+      saveCachedConfig(applyCloudConfig(config))
     } catch (error) {
       if (!isTransientPublishError(error)) {
         abandonPendingInstances(error)
@@ -617,11 +698,15 @@ export default function Page() {
     }
   }
 
-  /** Publica la lista compartida completa (con fusión anti-pérdidas).
-   *  Las instancias privadas nunca se publican. */
-  function publishShared(view: CustomServer[]) {
+  /**
+   * Publica la lista compartida completa (con fusión anti-pérdidas).
+   *  Las instancias privadas nunca se publican. Antes de enviar, las imágenes
+   *  grandes se suben al relay y solo viaja su URL: así no se cortan y el
+   *  documento que bajan todos los equipos se mantiene pequeño. */
+  async function publishShared(view: CustomServer[]) {
+    const offloaded = await Promise.all(view.map((entry) => offloadInstanceImages(entry)))
     if (isRelayEnabled()) {
-      return relayPost('/v1/instances', { instances: view }).then((result) => {
+      return relayPost('/v1/instances', { instances: offloaded }).then((result) => {
         if (!result.ok || !result.config) {
           // El código HTTP viaja con el error para saber si se puede reintentar.
           const failure = new Error(result.error || 'relay-error') as Error & { status?: number }
@@ -633,7 +718,7 @@ export default function Page() {
     }
     return applyRemoteChange((doc) => ({
       ...doc,
-      instances: mergeInstanceLists(view, doc.instances || []),
+      instances: mergeInstanceLists(offloaded, doc.instances || []),
     }))
   }
 
@@ -674,8 +759,7 @@ export default function Page() {
       const pending = pendingPublicInstances(local, normalizeServers((known || loadCachedConfig()).instances))
       if (pending.length === 0) return
       const config = await publishInstances(pending)
-      setRemoteConfig(config)
-      saveCachedConfig(config)
+      saveCachedConfig(applyCloudConfig(config))
     } catch (error) {
       // Los fallos de red siguen en cola y se reintentan con espera; un rechazo
       // permanente (413 por banner grande, 403 sin permiso) se avisa una vez y
@@ -709,8 +793,7 @@ export default function Page() {
       if (result.ok && result.config) {
         vaultLocalSigRef.current = plainSignature
         vaultHasRemoteRef.current = true
-        setRemoteConfig(result.config)
-        saveCachedConfig(result.config)
+        saveCachedConfig(applyCloudConfig(result.config))
       }
     } catch {}
   }
@@ -827,7 +910,7 @@ export default function Page() {
         instances: mergeInstanceLists(publishList, current.instances || []),
       }))
       void publishInstances(publishList)
-        .then((config) => setRemoteConfig(config))
+        .then((config) => applyCloudConfig(config))
         .catch((error: unknown) => {
           // Un rechazo permanente sale de la cola y se avisa una sola vez; un
           // fallo de red se queda pendiente y se reintenta con espera.
@@ -1009,9 +1092,15 @@ export default function Page() {
           const base = staff ? { ...config, admins: staff.admins, bans: staff.bans } : config
           // Un cambio local todavía sin confirmar nunca se pisa con el documento
           // de la nube (antes la instancia recién creada "desaparecía").
-          const next = pendingInstancesRef.current.length
+          const merged = pendingInstancesRef.current.length
             ? { ...base, instances: mergeInstanceLists(pendingInstancesRef.current, base.instances || []) }
             : base
+          // Imágenes cortadas por el relay: se reparan antes de pintar.
+          const next = healCloudMedia(merged, [
+            remoteConfigRef.current.instances || [],
+            customServersRef.current,
+            pendingInstancesRef.current,
+          ])
           setRemoteConfig(next)
           saveCachedConfig(next)
           void mergePrivateVault(config)
@@ -1050,6 +1139,43 @@ export default function Page() {
     setDiscordEnabled(view.discordPresence)
     window.ekoLauncher?.applySettings(view)
   }, [view])
+
+  // Migración de las copias locales de este equipo: si el baúl guarda imágenes
+  // grandes como data URL (subidas antes de que existiera el almacenamiento
+  // externo), se suben al relay y se deja solo la URL. Así caben en localStorage
+  // (cuota de ~5 MB) y la próxima publicación no arrastra megas. Si no hay red
+  // se queda como está y se reintenta en el próximo arranque.
+  useEffect(() => {
+    let active = true
+    const migrate = async () => {
+      const local = loadCustomServers()
+      const big = local.filter((entry) =>
+        ['banner', 'icon', 'background'].some((field) => {
+          const value = (entry as Record<string, unknown>)[field]
+          return typeof value === 'string' && value.startsWith('data:image/') && value.length > 400_000
+        }),
+      )
+      if (big.length === 0) return
+      const done = new Set<string>()
+      const migrated: CustomServer[] = []
+      for (const entry of local) {
+        const offloaded = big.includes(entry) ? await offloadInstanceImages(entry) : entry
+        const changed = ['banner', 'icon', 'background'].some(
+          (field) => (offloaded as Record<string, unknown>)[field] !== (entry as Record<string, unknown>)[field],
+        )
+        if (changed) done.add(entry.id)
+        migrated.push(changed ? offloaded : entry)
+      }
+      if (!active || done.size === 0) return
+      setCustomServers(migrated)
+      customServersRef.current = migrated
+      saveCustomServers(migrated)
+    }
+    void migrate()
+    return () => {
+      active = false
+    }
+  }, [])
 
   // La configuración de administración se guarda y se lee en este equipo.
   // Para llevarla a otro equipo se usa Exportar/Importar en el panel de admin.
@@ -1340,7 +1466,7 @@ export default function Page() {
         instances: mergeInstanceLists([tombstone], current.instances || []),
       }))
       void removeSharedInstance(target)
-        .then((config) => setRemoteConfig(config))
+        .then((config) => applyCloudConfig(config))
         .catch(() => showToast('No se pudo sincronizar el borrado con la nube.'))
     } else if (target.private) {
       // Tombstone cifrado: evita que la privada reaparezca desde otro equipo.
@@ -1455,7 +1581,7 @@ export default function Page() {
         instances: mergeInstanceLists([entry], current.instances || []),
       }))
       void publishInstances([entry])
-        .then((config) => setRemoteConfig(config))
+        .then((config) => applyCloudConfig(config))
         .catch((error: unknown) => {
           if (isTransientPublishError(error)) {
             showToast('Sin conexión con la nube: la instancia se guardó solo en este equipo.', 'info')
@@ -1550,8 +1676,7 @@ export default function Page() {
         // buscar una instancia por código no borre administradores ni baneos.
         const staff = staffRef.current
         const withStaff = staff ? { ...fresh, admins: staff.admins, bans: staff.bans } : fresh
-        setRemoteConfig(withStaff)
-        saveCachedConfig(withStaff)
+        saveCachedConfig(applyCloudConfig(withStaff))
         found = lookup(fresh)
       }
     }
