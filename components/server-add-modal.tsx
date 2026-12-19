@@ -15,20 +15,30 @@ import {
   X,
 } from 'lucide-react'
 import type { CustomServer } from '@/lib/servers'
+import { fileToDataUrl } from '@/lib/media'
+import { toCloudImage } from '@/lib/cloud-image'
 import { useClosing } from '@/lib/use-closing'
 import { PlayProperties } from '@/components/play-customizer'
 import { type PlayButtonConfig, normalizePlayButton } from '@/lib/play-button'
 import { generateInstanceCode, isValidInstanceCode, normalizeInstanceCode } from '@/lib/instance-codes'
 
-function readImage(file: File, onDone: (dataUrl: string) => void, onError: (message: string) => void) {
-  if (!file.type.startsWith('image/')) {
-    onError('El archivo debe ser una imagen PNG, JPG o WEBP.')
-    return
+/**
+ * Lee la imagen del selector tal cual (sin comprimir: los renders se guardan
+ * a calidad completa) y, si es grande, la sube al relay para que en el
+ * documento de la nube solo viaje su URL. El relay recorta lo que pase de 3 M
+ * de caracteres dentro del JSON y un data URL cortado deja el fondo en negro;
+ * fuera del JSON no hay tope y se sirve con caché permanente.
+ */
+async function readImage(file: File, onDone: (value: string) => void, onError: (message: string) => void) {
+  try {
+    if (!file.type.startsWith('image/')) {
+      onError('El archivo debe ser una imagen PNG, JPG o WEBP.')
+      return
+    }
+    onDone(await toCloudImage(await fileToDataUrl(file)))
+  } catch (error) {
+    onError(error instanceof Error ? error.message : 'No se pudo leer la imagen.')
   }
-  const reader = new FileReader()
-  reader.onload = () => onDone(String(reader.result || ''))
-  reader.onerror = () => onError('No se pudo leer la imagen.')
-  reader.readAsDataURL(file)
 }
 
 export function ServerAddModal({
