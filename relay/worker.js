@@ -1178,15 +1178,26 @@ export default {
       const name = text(url.pathname.slice('/v1/image/'.length).split('/')[0], 80)
       const match = /^([0-9a-f]{64})\.(png|jpg|gif|webp|avif)$/.exec(name)
       if (!match) return json({ error: 'not-found' }, 404)
-      const object = await env.FILES.get(`images/${name}`)
-      if (!object) return json({ error: 'not-found' }, 404)
-      return new Response(object.body, {
+      // FILES es un binding de KV: `get` devuelve el valor directamente (no un
+      // objeto con `.body` como R2). Sin el tipo `arrayBuffer` se leería como
+      // texto y la imagen llegaría vacía.
+      const bytes = await env.FILES.get(`images/${name}`, 'arrayBuffer')
+      if (!bytes) return json({ error: 'not-found' }, 404)
+      const mime = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        gif: 'image/gif',
+        webp: 'image/webp',
+        avif: 'image/avif',
+      }[match[2]]
+      return new Response(bytes, {
         status: 200,
         headers: {
           ...CORS,
-          'content-type': object.httpMetadata?.contentType || 'application/octet-stream',
+          'content-type': mime,
+          'content-length': String(bytes.byteLength),
           'cache-control': 'public, max-age=31536000, immutable',
-          etag: object.httpEtag,
+          etag: `"${match[1]}"`,
         },
       })
     }
@@ -1196,17 +1207,22 @@ export default {
       const rest = url.pathname.slice('/v1/pack/'.length)
       const digest = text(rest.split('/')[0], 64)
       if (!/^[0-9a-f]{64}$/.test(digest)) return json({ error: 'not-found' }, 404)
-      const object = await env.FILES.get(`packs/${digest}`)
-      if (!object) return json({ error: 'not-found' }, 404)
+      // FILES es KV (ver arriba): se lee como bytes y el nombre del archivo
+      // vive en los metadatos, que `head` sí devuelve.
+      const key = `packs/${digest}`
+      const bytes = await env.FILES.get(key, 'arrayBuffer')
+      if (!bytes) return json({ error: 'not-found' }, 404)
+      const head = await env.FILES.head(key)
       const headers = {
         ...CORS,
         'content-type': 'application/octet-stream',
+        'content-length': String(bytes.byteLength),
         'cache-control': 'public, max-age=31536000, immutable',
-        etag: object.httpEtag,
+        etag: `"${digest}"`,
       }
-      const name = object.customMetadata?.name
+      const name = head?.metadata?.name
       if (name) headers['content-disposition'] = `attachment; filename="${name.replace(/["\\]/g, '')}"`
-      return new Response(object.body, { status: 200, headers })
+      return new Response(bytes, { status: 200, headers })
     }
 
     // Staff (admins y baneos): se guarda en su propio archivo (unos pocos
