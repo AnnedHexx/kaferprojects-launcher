@@ -1303,7 +1303,7 @@ export default function Page() {
       } else {
         // Rich Presence del menú: funciona sin tener ninguna instancia predeterminada.
         setDiscordActivity({
-          details: view.richServers ? 'En el menú de KaferProjects Launcher' : 'Explorando KaferProjects Launcher',
+          details: view.richServers ? 'En el menú' : 'Explorando KaferProjects Launcher',
           largeImageKey: 'logo',
           largeImageText: 'KaferProjects Launcher - Launcher de Minecraft Bedrock',
         })
