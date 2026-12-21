@@ -395,7 +395,7 @@ function startPresence() {
   if (presence) return presence
   presence = new DiscordPresence()
   presence.setActivity({
-    details: 'En el menú principal',
+    details: 'En el menú',
     state: 'Explorando la red KaferProjects',
   })
   return presence
