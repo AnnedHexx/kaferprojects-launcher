@@ -658,8 +658,20 @@ function readLocalCache(): unknown {
 
 function saveCachedConfigSafe(config: AdminConfig) {
   if (!hasWindow()) return
+  const KEY = 'eko.remote-config.v1'
   try {
-    window.localStorage.setItem('eko.remote-config.v1', JSON.stringify(config))
+    window.localStorage.setItem(KEY, JSON.stringify(config))
+    return
+  } catch {
+    // Sin cabida (el documento pasa de la cuota de ~5 MB): se guarda una copia
+    // sin los baúles cifrados, que es lo que la pantalla de arranque necesita.
+    // Antes se descartaba entero y el launcher arrancaba con una copia vieja
+    // (con los banners cortados) hasta que la nube respondía.
+  }
+  try {
+    const ligero: Record<string, unknown> = { ...(config as unknown as Record<string, unknown>) }
+    delete ligero.vaults
+    window.localStorage.setItem(KEY, JSON.stringify(ligero))
   } catch {}
 }
 
