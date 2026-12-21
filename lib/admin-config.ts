@@ -283,14 +283,26 @@ export function loadCachedConfig(): AdminConfig {
 
 export function saveCachedConfig(config: AdminConfig) {
   if (typeof window === 'undefined') return
-  try {
-    const raw = JSON.stringify(config)
-    // localStorage admite ~5 MB y el documento compartido pasa de 20 MB por los
-    // banners de las instancias: serializarlo en cada sondeo solo gastaba CPU
-    // y la escritura terminaba fallando en silencio.
-    if (raw.length > 4_000_000) return
-    window.localStorage.setItem(CONFIG_KEY, raw)
-  } catch {}
+  const guardar = (text: string) => {
+    try {
+      window.localStorage.setItem(CONFIG_KEY, text)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const raw = JSON.stringify(config)
+  // localStorage admite ~5 MB. El documento compartido pasa de ese tope (casi
+  // todo son baúles cifrados) y antes se descartaba entero: la caché se quedaba
+  // con una copia vieja —con los banners cortados— y el launcher arrancaba roto
+  // hasta que la nube respondía.
+  if (raw.length <= 4_000_000 && guardar(raw)) return
+  // Sin cabida: se guarda la copia sin los baúles (se releen de la nube y
+  // además tienen su propio almacenamiento por cuenta).
+  const ligero: Record<string, unknown> = { ...(config as unknown as Record<string, unknown>) }
+  delete ligero.vaults
+  const lightRaw = JSON.stringify(ligero)
+  if (lightRaw.length <= 4_000_000) guardar(lightRaw)
 }
 
 export function isConfigAdmin(config: AdminConfig, gamertag?: string | null): boolean {
