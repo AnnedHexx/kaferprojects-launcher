@@ -1196,7 +1196,7 @@ export default {
           ...CORS,
           'content-type': mime,
           'content-length': String(bytes.byteLength),
-          'cache-control': 'public, max-age=31536000, immutable',
+          'cache-control': 'public, max-age=86400, immutable',
           etag: `"${match[1]}"`,
         },
       })
@@ -1217,7 +1217,7 @@ export default {
         ...CORS,
         'content-type': 'application/octet-stream',
         'content-length': String(bytes.byteLength),
-        'cache-control': 'public, max-age=31536000, immutable',
+        'cache-control': 'public, max-age=86400, immutable',
         etag: `"${digest}"`,
       }
       const name = head?.metadata?.name
