@@ -117,8 +117,8 @@ Orden de prioridad:
 
 | Situación | details | state |
 | --- | --- | --- |
-| En el menú | `En el menú de KaferProjects Launcher` | `Conectado como <gamertag>` |
-| Jugando | `Jugando en <instancia>` | `Conectado como <gamertag>` |
+| En el menú | `En el menú` | *(sin estado)* |
+| Jugando | `Jugando en <instancia>` | *(sin estado)* |
 
 Si "Mostrar instancia en Discord" está desactivado, se usan los textos genéricos
-(`Explorando KaferProjects Launcher` / `Minecraft Bedrock`).
+(`En el menú` / `Jugando en KaferProjects Launcher`).
