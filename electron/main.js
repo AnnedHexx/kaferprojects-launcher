@@ -394,9 +394,9 @@ function scheduleSetupCleanup() {
 function startPresence() {
   if (presence) return presence
   presence = new DiscordPresence()
+  // Sin texto de estado: el arranque no anuncia "explorando la red".
   presence.setActivity({
     details: 'En el menú',
-    state: 'Explorando la red KaferProjects',
   })
   return presence
 }
