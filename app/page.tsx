@@ -395,11 +395,11 @@ type LauncherServer = {
 }
 
 /**
- * Imagen grande del rich presence: la de la instancia (icono, banner o fondo) y,
- * si no hay ninguna que Discord pueda mostrar, el logo de la app.
+ * Imagen grande del rich presence: la foto de la instancia (banner, icono o
+ * fondo) y, si no hay ninguna que Discord pueda mostrar, el logo de la app.
  */
 async function presencePicture(server?: LauncherServer | null): Promise<string> {
-  for (const candidate of [server?.icon, server?.image, server?.background]) {
+  for (const candidate of [server?.image, server?.icon, server?.background]) {
     const url = await publicPictureUrl(candidate)
     if (url) return url
   }
@@ -1293,12 +1293,16 @@ export default function Page() {
     const playingServer = playing ? allServers.find((s) => s.name === playing) : null
     void (async () => {
       const picture = playing ? await presencePicture(playingServer) : 'logo'
+      // Icono de la instancia en la esquina (imagen pequeña del presence).
+      const iconUrl = playing && playingServer ? await publicPictureUrl(playingServer.icon) : ''
+      const smallIcon = iconUrl && iconUrl !== picture ? iconUrl : ''
       if (cancelled) return
       if (playing) {
         setDiscordActivity({
           details: view.richServers ? `Jugando en ${playing}` : 'Jugando en KaferProjects Launcher',
           largeImageKey: picture,
           largeImageText: view.richServers ? playing : 'KaferProjects Launcher',
+          ...(smallIcon ? { smallImageKey: smallIcon, smallImageText: playing } : {}),
         })
       } else {
         // Rich Presence del menú: funciona sin tener ninguna instancia predeterminada.
@@ -1313,6 +1317,27 @@ export default function Page() {
       cancelled = true
     }
   }, [screen, view.discordPresence, view.richServers, playing, allServers])
+
+  // Precarga los banners/iconos de la lista de instancias. Pesan ~3 MB cada
+  // uno y sin este calentamiento el tile de la lista sale degradado un par de
+  // segundos la primera vez (el fondo y el icono sí se piden antes).
+  useEffect(() => {
+    if (screen !== 'launcher') return
+    if (view.liteMode) return
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+    if (conn?.saveData) return
+    const timer = window.setTimeout(() => {
+      for (const item of allServers.slice(0, 12)) {
+        for (const src of [item.image, item.icon]) {
+          if (src && /^https:\/\//i.test(src)) {
+            const warm = new Image()
+            warm.src = src
+          }
+        }
+      }
+    }, 2500)
+    return () => window.clearTimeout(timer)
+  }, [screen, view.liteMode, allServers])
 
   useEffect(() => {
     if (!settings.saveHistory) {
