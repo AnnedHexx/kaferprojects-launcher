@@ -411,11 +411,22 @@ function normalizeActivity(activity) {
   if (!activity || typeof activity !== 'object') return null
   const clean = {}
   const text = (value, max) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined)
+  // Imagen del presence: Discord acepta claves de asset cortas (32) o URLs
+  // https públicas (hasta 256). Antes se cortaba todo a 32 caracteres y una
+  // URL quedaba invalida, asi que la instancia nunca se llegaba a mostrar.
+  const image = (value) => {
+    const raw = typeof value === 'string' ? value.trim() : ''
+    if (!raw) return undefined
+    return /^https:\/\//i.test(raw) ? raw.slice(0, 256) : raw.slice(0, 32)
+  }
   const details = text(activity.details, 128)
   const state = text(activity.state, 128)
   if (details) clean.details = details
   if (state) clean.state = state
-  if (activity.largeImageKey) clean.largeImageKey = String(activity.largeImageKey).slice(0, 32)
+  const largeImageKey = image(activity.largeImageKey)
+  const smallImageKey = image(activity.smallImageKey)
+  if (largeImageKey) clean.largeImageKey = largeImageKey
+  if (smallImageKey) clean.smallImageKey = smallImageKey
   if (activity.largeImageText) clean.largeImageText = String(activity.largeImageText).slice(0, 128)
   if (activity.smallImageText) clean.smallImageText = String(activity.smallImageText).slice(0, 128)
   if (Array.isArray(activity.buttons)) {
