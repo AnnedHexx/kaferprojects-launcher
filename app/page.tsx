@@ -394,18 +394,6 @@ type LauncherServer = {
   addons?: ServerAddon[]
 }
 
-/**
- * Imagen grande del rich presence: la foto de la instancia (banner, icono o
- * fondo) y, si no hay ninguna que Discord pueda mostrar, el logo de la app.
- */
-async function presencePicture(server?: LauncherServer | null): Promise<string> {
-  for (const candidate of [server?.image, server?.icon, server?.background]) {
-    const url = await publicPictureUrl(candidate)
-    if (url) return url
-  }
-  return 'logo'
-}
-
 function ServerDots() {
   return (
     <span className="server-dots" aria-hidden="true">
@@ -1292,17 +1280,17 @@ export default function Page() {
     // Solo se anuncia "jugando" cuando el usuario se ha unido de verdad a una instancia.
     const playingServer = playing ? allServers.find((s) => s.name === playing) : null
     void (async () => {
-      const picture = playing ? await presencePicture(playingServer) : 'logo'
       // Icono de la instancia en la esquina (imagen pequeña del presence).
       const iconUrl = playing && playingServer ? await publicPictureUrl(playingServer.icon) : ''
-      const smallIcon = iconUrl && iconUrl !== picture ? iconUrl : ''
       if (cancelled) return
       if (playing) {
         setDiscordActivity({
           details: view.richServers ? `Jugando en ${playing}` : 'Jugando en KaferProjects Launcher',
-          largeImageKey: picture,
-          largeImageText: view.richServers ? playing : 'KaferProjects Launcher',
-          ...(smallIcon ? { smallImageKey: smallIcon, smallImageText: playing } : {}),
+          // Imagen grande: SIEMPRE el logo del launcher. La instancia solo se
+          // anuncia en el texto y en el icono pequeño de la esquina.
+          largeImageKey: 'logo',
+          largeImageText: 'KaferProjects Launcher - Launcher de Minecraft Bedrock',
+          ...(iconUrl ? { smallImageKey: iconUrl, smallImageText: playing } : {}),
         })
       } else {
         // Rich Presence del menú: funciona sin tener ninguna instancia predeterminada.
