@@ -39,7 +39,15 @@ const hasSingleInstanceLock = app.isPackaged && !installerMode ? app.requestSing
 if (!hasSingleInstanceLock) {
   app.quit()
 } else {
-  app.on('second-instance', () => showMainWindow())
+  // Alguien abrió otra copia del launcher mientras este corría (atajo pulsado
+  // dos veces, otro proceso que arranca el exe...). Se anota quién fue y, si la
+  // ventana ya está a la vista, NO se le roba el foco: solo parpadea el botón
+  // de la barra. Así un relanzamiento automático no te devuelve al launcher
+  // mientras trabajas en otra ventana.
+  app.on('second-instance', (_event, commandLine = []) => {
+    logWindowEvent(`segunda-instancia argv=${JSON.stringify(commandLine)}`)
+    showMainWindow('segunda-instancia')
+  })
 }
 
 // Procesos auxiliares lanzados por la app (escaneo de puertos de instancias).
@@ -66,6 +74,18 @@ function logBoot(message) {
   } catch {}
 }
 
+// Registro de la ventana (siempre activo, muy ligero): anota cada vez que la
+// ventana principal se muestra o gana el foco y desde qué motivo. Si algún día
+// vuelve a quejarse de que "te devuelve al launcher sin querer", este archivo
+// (%APPDATA%\KaferProjectsLauncher\window.log) dice exactamente cuándo y por
+// qué se trajo la ventana al frente.
+function logWindowEvent(message) {
+  try {
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.appendFileSync(path.join(configDir, 'window.log'), `[${new Date().toISOString()}] ${message}\n`)
+  } catch {}
+}
+
 // Diagnóstico de bloqueos (solo con EKO_DEBUG=1): si el bucle de eventos del
 // proceso principal se queda sin avanzar (una operación síncrona larga), este
 // latido llega tarde y lo deja anotado en el log con su duración.
@@ -79,8 +99,17 @@ if (process.env.EKO_DEBUG === '1') {
   }, 2000).unref?.()
 }
 
-function showMainWindow() {
+function showMainWindow(reason = 'tray') {
   if (!mainWindow || mainWindow.isDestroyed()) return
+  const visible = mainWindow.isVisible() && !mainWindow.isMinimized()
+  logWindowEvent(`showMainWindow motivo=${reason} visible=${visible}`)
+  // Un relanzamiento del exe con la ventana ya a la vista no debe llevarse el
+  // foco: basta con avisar en la barra (un parpadeo). El resto de motivos
+  // (bandeja, notificación, menú) sí son peticiones tuyas y sí la traen.
+  if (reason === 'segunda-instancia' && visible) {
+    try { mainWindow.flashFrame(true) } catch {}
+    return
+  }
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
@@ -126,7 +155,7 @@ function ensureTray() {
     tray.setToolTip('KaferProjects Launcher')
     tray.setContextMenu(
       Menu.buildFromTemplate([
-        { label: 'Abrir KaferProjects Launcher', click: () => showMainWindow() },
+        { label: 'Abrir KaferProjects Launcher', click: () => showMainWindow('menu') },
         { type: 'separator' },
         {
           label: 'Salir',
@@ -234,6 +263,13 @@ function openMain(installPath) {
   })
 
   mainWindow.setMenuBarVisibility(false)
+
+  // Trazas de foco/visibilidad (a window.log): cada "foco" sin un motivo
+  // registrado justo antes es la pista de quién está robando la ventana.
+  mainWindow.on('focus', () => logWindowEvent('ventana principal: foco'))
+  mainWindow.on('show', () => logWindowEvent('ventana principal: show'))
+  mainWindow.on('maximize', () => logWindowEvent('ventana principal: maximize'))
+  mainWindow.on('restore', () => logWindowEvent('ventana principal: restore'))
 
   // Seguridad: nada de ventanas nuevas, navegación externa ni DevTools en producción.
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -498,7 +534,7 @@ ipcMain.on('notify:show', (_event, payload = {}) => {
   if (!body) return
   try {
     const notification = new Notification({ title, body, silent: false })
-    notification.on('click', () => showMainWindow())
+    notification.on('click', () => showMainWindow('notificacion'))
     notification.show()
   } catch {}
 })
