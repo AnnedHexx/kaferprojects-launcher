@@ -1517,6 +1517,10 @@ export default function Page() {
     }
 
     joiningRef.current = true
+    // Pintado inmediato: "CONECTANDO…" aparece en el mismo clic, antes de
+    // cualquier await (ping de red, portapapeles...). Si algo se bloquea,
+    // el finally lo vuelve a "JUGAR".
+    setJoining(true)
     try {
       // Si el caché decía que estaba encendido, se confirma al pulsar: solo se
       // bloquea si el servidor contesta que está apagado (`definitive`). Un
@@ -1543,7 +1547,6 @@ export default function Page() {
         return
       }
 
-      setJoining(true)
       trackJoin('lanzando juego', { instancia: target.name, host: target.ip, port: target.port })
       const result = await window.ekoLauncher?.joinGame?.({ ip: target.ip || '', port: target.port || 19132 })
       if (!result?.ok) {
